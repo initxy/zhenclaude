@@ -52,10 +52,30 @@ relay-audit --base-url https://relay.example --json > report.json
 # or ~/.config/relay-audit/official-key (mode 600 required).
 ```
 
+## Probe families
+
+| Family | Checks | Without an official key |
+| --- | --- | --- |
+| purity | hi token baseline, `<dump>` disclosure, identity keyword, tail canary, UA conditional routing | runs on the in-repo snapshot baseline; undocumented models are UNKNOWN |
+| counting | four-shape token comparison against live `count_tokens`, cache threshold points | unavailable as a whole; the hi snapshot still backs purity |
+| signature | official-key replay of signed thinking blocks: intact, tampered signature, edited system, edited history, READ/DROP token delta | unavailable; no static substitute exists |
+| stability | SSE event order, fake-stream re-chunking, usage plausibility, unknown-model and `max_tokens=-1` error fingerprints | runs |
+| channel | pool/gateway header and message-id signals, informational only | runs |
+
+At most 15 serialized requests to the endpoint under test per run. Network
+failures degrade the affected family to UNKNOWN instead of aborting the run.
+
+### Pre-release status
+
+The four families are implemented and covered by 52 fake-connector unit
+tests (no sockets). Live calibration against the official API, three
+sotarelay line shapes and a known-bad relay is still pending an official
+Console key; treat the first tag as a preview, not a calibrated release.
+
 ## Development
 
 ```bash
-PYTHONPATH=src python -m unittest discover -s tests -v
+PYTHONPATH=src:tests python -m unittest discover -s tests -v
 ```
 
 ## License

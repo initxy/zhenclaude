@@ -72,17 +72,25 @@ class HTTPClient:
                 raise ResponseTooLarge(f"response exceeds {self._max_bytes} bytes")
 
     def post(self, path: str, headers: dict[str, str], body: bytes) -> Response:
-        conn = self._connect()
-        conn.request("POST", path, body=body, headers=headers)
-        response = conn.getresponse()
-        raw = self._read_capped(response)
+        try:
+            conn = self._connect()
+            conn.request("POST", path, body=body, headers=headers)
+            response = conn.getresponse()
+            raw = self._read_capped(response)
+        except Exception:
+            self.close()
+            raise
         # 3xx is returned, never followed: a redirect is evidence itself.
         return Response(response.status, {k.lower(): v for k, v in response.getheaders()}, raw)
 
     def post_stream(self, path: str, headers: dict[str, str], body: bytes):
-        conn = self._connect()
-        conn.request("POST", path, body=body, headers=headers)
-        response = conn.getresponse()
+        try:
+            conn = self._connect()
+            conn.request("POST", path, body=body, headers=headers)
+            response = conn.getresponse()
+        except Exception:
+            self.close()
+            raise
         headers_lc = {k.lower(): v for k, v in response.getheaders()}
 
         def chunks():
