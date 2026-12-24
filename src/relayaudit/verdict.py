@@ -1,8 +1,13 @@
-"""Verdict model shared by every probe family and the scoring engine.
+"""Verdict model shared by every probe.
 
-A finding is one check with one of three states. UNKNOWN means the evidence
-to decide does not exist (no official key, an undocumented model, an
-endpoint that refused the probe) — never a guess dressed as a pass.
+- pass:     the check ran and the expected behaviour was observed
+- anomaly:  the check ran and contradicts the expected behaviour
+- unknown:  the check ran but the evidence cannot decide it
+- info:     a measurement or a clue that is never judged
+- skipped:  the check did not run (not part of this mode, no official key)
+
+UNKNOWN is never folded into PASS: a report always says what it could not
+decide and why.
 """
 
 from dataclasses import dataclass, field
@@ -14,22 +19,58 @@ class Verdict(str, Enum):
     PASS = "pass"
     ANOMALY = "anomaly"
     UNKNOWN = "unknown"
+    INFO = "info"
+    SKIPPED = "skipped"
+
+
+SEVERITIES = ("critical", "major", "minor")
+
+# What a verdict rests on, strongest first.
+BASES = {
+    "official_live": "请官方接口当场核对",
+    "documented": "官方文档里写明的",
+    "snapshot": "别人公开的参考数字",
+    "observed": "这次直接看到的",
+    "heuristic": "按经验判断",
+}
 
 
 @dataclass
 class Finding:
-    family: str
     check: str
     verdict: Verdict
     detail: str
-    evidence: dict[str, Any] = field(default_factory=dict)
-    hard_cap: int | None = None  # set when this anomaly caps the whole score
+    basis: str = "observed"
+    severity: str | None = None
+    observed: dict[str, Any] = field(default_factory=dict)
+    expected: dict[str, Any] = field(default_factory=dict)
+    evidence: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        if self.basis not in BASES:
+            raise ValueError(f"unknown basis: {self.basis}")
+        if self.verdict is Verdict.ANOMALY:
+            if self.severity not in SEVERITIES:
+                raise ValueError(f"anomaly {self.check} needs a severity")
+        else:
+            self.severity = None
 
 
-@dataclass
-class ProbeResult:
-    family: str
-    available: bool
-    findings: list[Finding]
-    raw: dict[str, Any] = field(default_factory=dict)
-    unavailable_reason: str | None = None
+def passed(check, detail, **kw) -> Finding:
+    return Finding(check, Verdict.PASS, detail, **kw)
+
+
+def anomaly(check, severity, detail, **kw) -> Finding:
+    return Finding(check, Verdict.ANOMALY, detail, severity=severity, **kw)
+
+
+def unknown(check, detail, **kw) -> Finding:
+    return Finding(check, Verdict.UNKNOWN, detail, **kw)
+
+
+def info(check, detail, **kw) -> Finding:
+    return Finding(check, Verdict.INFO, detail, **kw)
+
+
+def skipped(check, detail, **kw) -> Finding:
+    return Finding(check, Verdict.SKIPPED, detail, **kw)

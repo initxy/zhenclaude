@@ -3,32 +3,32 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from relayaudit.config import (
-    ConfigError, build, read_official_key, validate_base_url,
-)
+from relayaudit.config import ConfigError, build, normalize_base_url, read_official_key
 
 
-class TestValidateBaseURL(unittest.TestCase):
-    def test_accepts_https_host_root(self):
-        self.assertEqual(validate_base_url("https://relay.example/"),
-                         "https://relay.example")
+class TestBaseURL(unittest.TestCase):
+    def test_accepts_what_people_paste(self):
+        for raw, expected in (
+                ("https://relay.example/", "https://relay.example"),
+                ("relay.example", "https://relay.example"),
+                (" https://relay.example/v1 ", "https://relay.example"),
+                ("https://relay.example/v1/messages", "https://relay.example"),
+                ("https://relay.example/claude/v1/", "https://relay.example/claude"),
+                ("https://relay.example:8443/api", "https://relay.example:8443/api"),
+                ("http://127.0.0.1:8901", "http://127.0.0.1:8901")):
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_base_url(raw), expected)
 
-    def test_rejects_http(self):
-        with self.assertRaises(ConfigError):
-            validate_base_url("http://relay.example")
+    def test_rejects(self):
+        for bad in ("", "http://relay.example", "ftp://relay.example", "https:///path",
+                    "https://user:pass@relay.example", "https://relay.example?x=1",
+                    "https://relay.example#frag", "https://relay.example:99999", "https://a b.example",
+                    "https://relay.example/\r\nx"):
+            with self.subTest(bad=bad), self.assertRaises(ConfigError):
+                normalize_base_url(bad)
 
-    def test_rejects_userinfo_query_fragment_and_path(self):
-        for bad in ("https://user:pass@relay.example",
-                    "https://relay.example?x=1",
-                    "https://relay.example#frag",
-                    "https://relay.example/v1/messages"):
-            with self.subTest(bad=bad):
-                with self.assertRaises(ConfigError):
-                    validate_base_url(bad)
-
-    def test_rejects_missing_host(self):
-        with self.assertRaises(ConfigError):
-            validate_base_url("https:///path")
+    def test_plain_http_needs_an_explicit_yes(self):
+        self.assertEqual(normalize_base_url("http://relay.example", allow_http=True), "http://relay.example")
 
 
 class TestOfficialKey(unittest.TestCase):
@@ -57,15 +57,20 @@ class TestOfficialKey(unittest.TestCase):
 
 
 class TestBuild(unittest.TestCase):
-    def test_builds_config_and_defaults_model(self):
-        cfg = build("https://relay.example/", "sk-target", None, None, False)
-        self.assertEqual(cfg.target.base_url, "https://relay.example")
-        self.assertEqual(cfg.target.model, "claude-opus-5-5")
+    def test_defaults(self):
+        cfg = build("https://relay.example/", "sk-target-1")
+        self.assertEqual((cfg.base_url, cfg.model, cfg.mode), ("https://relay.example", "claude-opus-5-6", "standard"))
         self.assertIsNone(cfg.official_key)
 
-    def test_blank_target_key_refused(self):
-        with self.assertRaises(ConfigError):
-            build("https://relay.example", "  ", None, None, False)
+    def test_keys_stay_out_of_repr(self):
+        cfg = build("https://relay.example/", "sk-target-1", official_key="sk-official-1")
+        self.assertNotIn("sk-", repr(cfg))
+
+    def test_bad_input_refused(self):
+        for kw in ({"key": "  "}, {"key": "short"}, {"key": "sk-有中文-123"}, {"key": "sk-a b-12345"},
+                   {"model": "claude opus"}, {"mode": "extreme"}, {"auth": "cookie"}):
+            with self.subTest(kw=kw), self.assertRaises(ConfigError):
+                build(**{"base_url": "https://relay.example", "key": "sk-target-1", **kw})
 
 
 if __name__ == "__main__":

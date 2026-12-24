@@ -19,7 +19,7 @@ class Redactor:
         if isinstance(value, str):
             return self.text(value)
         if isinstance(value, dict):
-            return {k: self.jsonish(v) for k, v in value.items()}
-        if isinstance(value, list):
+            return {self.jsonish(k): self.jsonish(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
             return [self.jsonish(v) for v in value]
         return value
