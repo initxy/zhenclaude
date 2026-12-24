@@ -3,8 +3,8 @@
 - pass:     the check ran and the expected behaviour was observed
 - anomaly:  the check ran and contradicts the expected behaviour
 - unknown:  the check ran but the evidence cannot decide it
-- info:     a measurement or a clue that is never judged
-- skipped:  the check did not run (not part of this mode, no official key)
+- info:     a measurement that is never judged
+- skipped:  the check did not run (not part of this mode, no rule for this model)
 
 UNKNOWN is never folded into PASS: a report always says what it could not
 decide and why.
@@ -27,11 +27,10 @@ SEVERITIES = ("critical", "major", "minor")
 
 # What a verdict rests on, strongest first.
 BASES = {
-    "official_live": "请官方接口当场核对",
-    "documented": "官方文档里写明的",
-    "snapshot": "别人公开的参考数字",
-    "observed": "这次直接看到的",
-    "heuristic": "按经验判断",
+    "documented": "官方文档",
+    "measured": "实测基准",
+    "observed": "直接观测",
+    "heuristic": "经验规则",
 }
 
 

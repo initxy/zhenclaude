@@ -12,29 +12,20 @@ class FakeClock:
 
 
 class TestRequestBudget(unittest.TestCase):
-    def test_target_cap(self):
-        budget = RequestBudget(max_target=2, deadline_s=60, clock=FakeClock())
-        budget.target_request()
-        budget.target_request()
+    def test_cap(self):
+        budget = RequestBudget(2, 60, clock=FakeClock())
+        budget.request()
+        budget.request()
         with self.assertRaises(BudgetExceeded):
-            budget.target_request()
-        self.assertEqual(budget.target_calls, 2)
+            budget.request()
+        self.assertEqual(budget.sent, 2)
 
-    def test_official_calls_separate(self):
-        budget = RequestBudget(max_target=1, deadline_s=60, clock=FakeClock())
-        budget.target_request()
-        for _ in range(5):
-            budget.official_request()
-        self.assertEqual(budget.official_calls, 5)
-
-    def test_deadline_applies_to_both(self):
+    def test_deadline(self):
         clock = FakeClock()
-        budget = RequestBudget(max_target=10, deadline_s=10, clock=clock)
+        budget = RequestBudget(10, 10, clock=clock)
         clock.now += 11
         with self.assertRaises(BudgetExceeded):
-            budget.target_request()
-        with self.assertRaises(BudgetExceeded):
-            budget.official_request()
+            budget.request()
 
 
 if __name__ == "__main__":

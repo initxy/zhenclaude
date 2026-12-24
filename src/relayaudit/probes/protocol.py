@@ -1,5 +1,5 @@
-"""What replies look like: streaming, model names and ids, and two requests
-the official API must turn down. Most of it reads replies other checks asked
+"""What replies look like: streaming, model names, ids and errors, and three
+requests the API must turn down. Most of it reads replies other checks asked
 for, so it costs nothing."""
 
 import json
@@ -8,7 +8,9 @@ from collections import Counter
 from collections.abc import Iterator
 from statistics import median
 
-from ..baselines import POOL_HEADERS
+from ..baselines import COUNT_TOKENS, POOL_HEADERS, RATED
+from ..config import MODES
+from ..failures import BY_TYPE
 from ..session import TRANSIENT, Reply
 from ..verdict import Finding, anomaly, info, passed, skipped, unknown
 from . import Context
@@ -18,73 +20,101 @@ COUNT_TO = 120
 EVENT_ORDER = ("message_start", "content_block_start", "content_block_delta",
                "content_block_stop", "message_delta", "message_stop")
 MESSAGE_ID = re.compile(r"^msg_[0-9A-Za-z]{20,}$")
+AT_ONCE_MS = 200  # no model writes the numbers this fast
 MIN_DELTAS = 10
+NO_SUCH_EFFORT = "highest"
 
 
 def run(ctx: Context) -> Iterator[Finding]:
     stream = ctx.target.messages(
-        ctx.body(ctx.bank.ask("count", ctx.rng, n=COUNT_TO), max_tokens=4096), "从 1 写到 120")
+        ctx.body(ctx.bank.ask("count", ctx.rng, n=COUNT_TO), max_tokens=4096), f"流式输出 · 数字 1–{COUNT_TO}")
     ctx.shared["stream"] = stream
-    yield _stream(stream)
-    yield _output_tokens(stream)
+    yield _events(stream)
+    yield _timing(stream)
+    yield _output_tokens(ctx, stream)
     yield _unknown_model(ctx)
     yield _param_rule(ctx)
+    if ctx.cfg.mode == MODES[-1]:
+        yield _effort(ctx)
 
 
-def _stream(reply: Reply) -> Finding:
-    """Every step present, text arriving bit by bit, nothing lost on the way."""
-    check, evidence = "stream_delivery", [reply.exchange]
+def _events(reply: Reply) -> Finding:
+    """Every step present and in order, and nothing lost on the way."""
+    check, evidence = "sse_events", [reply.exchange]
     if not reply.ok:
-        return unknown(check, f"请求没有成功（{reply.why()}）", evidence=evidence)
+        return unknown(check, f"请求未成功（{reply.why()}）", evidence=evidence)
     if not reply.events:
-        return anomaly(check, "major", "要求边写边显示，它却等全部写完才一次给出", evidence=evidence)
+        return anomaly(check, "major", "stream 为 true，却未返回 SSE", basis="documented", evidence=evidence)
     kinds = [str(e.get("type")) for e in reply.events]
     first = [kinds.index(k) if k in kinds else -1 for k in EVENT_ORDER]
     missing = [k for k, i in zip(EVENT_ORDER, first) if i < 0]
+    seen = {int(n) for n in re.findall(r"\d{1,6}", reply.text)}
+    lost = [n for n in range(1, COUNT_TO + 1) if n not in seen]
+    kw = dict(evidence=evidence, basis="documented", expected={"events": list(EVENT_ORDER), "missing_numbers": []},
+              observed={"events": len(kinds), "missing_events": missing, "problems": reply.problems[:5],
+                        "missing_numbers": lost[:20]})
+    if missing:
+        return anomaly(check, "major", f"缺少事件 {'、'.join(missing)}", **kw)
+    if first != sorted(first) or reply.problems:
+        return anomaly(check, "major", f"事件顺序或结构有误（{(reply.problems or ['顺序'])[0][:80]}）", **kw)
+    # More than half gone is the model abbreviating, not the relay losing text.
+    if lost and reply.stop_reason == "end_turn" and len(lost) <= COUNT_TO // 2:
+        return anomaly(check, "minor", f"事件完整，但 {COUNT_TO} 个数字缺少 {len(lost)} 个", **{**kw, "basis": "heuristic"})
+    return passed(check, f"共 {len(kinds)} 个事件，数字{'完整' if not lost else '未全部输出'}", **kw)
+
+
+def _timing(reply: Reply) -> Finding:
+    check, evidence = "stream_timing", [reply.exchange]
+    if not reply.ok:
+        return unknown(check, f"请求未成功（{reply.why()}）", evidence=evidence)
     widths = [len(str(e["delta"].get("text") or "")) for e in reply.events
               if e.get("type") == "content_block_delta" and isinstance(e.get("delta"), dict)
               and e["delta"].get("type") == "text_delta"]
     times = [t for t, _ in reply.response.chunks] if reply.response else []
     span = times[-1] - times[0] if times else 0
-    seen = {int(n) for n in re.findall(r"\d{1,6}", reply.text)}
-    lost = [n for n in range(1, COUNT_TO + 1) if n not in seen]
-    kw = dict(evidence=evidence, observed={
-        "events": len(kinds), "missing_events": missing, "problems": reply.problems[:5], "text_deltas": len(widths),
-        "first_byte_ms": times[0] if times else None, "body_span_ms": span, "missing_numbers": lost[:20]})
-    if missing or first != sorted(first) or reply.problems:
-        return anomaly(check, "major", "返回的步骤不完整或顺序不对，有的软件会显示不出来", basis="documented", **kw)
-    kw["basis"] = "heuristic"
-    # More than half gone is the model abbreviating, not the relay losing text.
-    if lost and reply.stop_reason == "end_turn" and len(lost) <= COUNT_TO // 2:
-        return anomaly(check, "minor", f"让它从 1 写到 {COUNT_TO}，少了 {len(lost)} 个数，可能在半路丢了", **kw)
+    kw = dict(evidence=evidence, basis="heuristic", observed={
+        "text_deltas": len(widths), "first_byte_ms": times[0] if times else None, "body_span_ms": span})
+    if not reply.events:
+        return unknown(check, "未返回 SSE，无法测量", **kw)
     if len(widths) < MIN_DELTAS:
-        return unknown(check, "回答太短，看不出来", **kw)
+        return unknown(check, f"仅 {len(widths)} 个文本增量，不足以判定", **kw)
     # The last delta is a remainder, so it may be shorter than the rest.
     if len(set(widths[:-1])) == 1 and widths[0] > 0:
-        return anomaly(check, "minor", f"每一小段都正好 {widths[0]} 个字符，像是写完再切开、假装边写边发", **kw)
+        return anomaly(check, "minor", f"{len(widths)} 个增量长度均为 {widths[0]} 个字符，疑似完整生成后切分", **kw)
     if times and times[0] > 1500 and span < times[0] * 0.02:
-        return anomaly(check, "minor", f"等了 {times[0] / 1000:.1f} 秒，然后一下子全部出来", **kw)
-    return passed(check, "文字陆续出来，没有丢字", **kw)
+        return anomaly(check, "minor", f"等待 {times[0] / 1000:.1f} 秒后，全部内容在 {span} 毫秒内到达", **kw)
+    if span < AT_ONCE_MS:
+        return unknown(check, f"全部内容在 {span} 毫秒内到达，无法判定是否实时", **kw)
+    return passed(check, f"{len(widths)} 个文本增量，在 {span / 1000:.1f} 秒内陆续到达", **kw)
 
 
-def _output_tokens(reply: Reply) -> Finding:
+def _output_tokens(ctx: Context, reply: Reply) -> Finding:
     check, evidence = "output_tokens", [reply.exchange]
     blocked = reply.no_answer()
     if blocked:
         return unknown(check, blocked, evidence=evidence)
     count, words = reply.tokens("output_tokens"), len(re.findall(r"\S+", reply.text))
     thought = bool(reply.of_type("thinking") or reply.of_type("redacted_thinking"))
-    kw = dict(observed={"output_tokens": count, "visible_words": words, "has_thinking": thought},
-              evidence=evidence, basis="heuristic")
+    exact = not thought and ctx.cfg.model in RATED and reply.text.split() == [str(n) for n in range(1, COUNT_TO + 1)]
+    kw = dict(observed={"output_tokens": count, "words": words, "characters": len(reply.text), "has_thinking": thought},
+              expected={"output_tokens": COUNT_TOKENS} if exact else {}, evidence=evidence,
+              basis="measured" if exact else "heuristic")
     if count <= 0:
-        return anomaly(check, "minor", "明明有回答，却报成 0 个", **kw)
+        return anomaly(check, "minor", "已输出内容，上报为 0", **kw)
     if count > 4096:
-        return anomaly(check, "major", f"最多只能写 4096 个，却算了 {count} 个", **kw)
+        return anomaly(check, "major", f"上报 {count:,}，超过 max_tokens 4,096", **kw)
+    if exact:
+        share = 100 * (count / COUNT_TOKENS - 1)
+        detail = f"上报 {count}，基准 {COUNT_TOKENS}（{share:+.0f}%）"
+        if abs(share) <= 10:
+            return passed(check, detail, **kw)
+        return anomaly(check, "major" if share > 0 else "minor", detail + ("，且未返回思考块" if share > 0 else ""), **kw)
     if count < words // 2:
-        return anomaly(check, "minor", f"回答有 {words} 个词，只算了 {count} 个", **kw)
-    if not thought and words >= 20 and count > words * 8:
-        return anomaly(check, "major", f"回答只有 {words} 个词，却算了 {count} 个", **kw)
-    return passed(check, f"算了 {count} 个，和回答的长度相符", **kw)
+        return anomaly(check, "minor", f"输出 {words} 个词，仅上报 {count}", **kw)
+    # A token holds one character or more.
+    if not thought and count > len(reply.text) + 20:
+        return anomaly(check, "major", f"上报 {count}，而可见内容仅 {len(reply.text)} 个字符，且未返回思考块", **kw)
+    return passed(check, f"上报 {count}，输出 {words} 个词" + ("（含思考）" if thought else ""), **kw)
 
 
 def _everyday(ctx: Context, max_tokens: int, **extra) -> dict:
@@ -97,75 +127,97 @@ def _everyday(ctx: Context, max_tokens: int, **extra) -> dict:
 def _unknown_model(ctx: Context) -> Finding:
     check, name = "unknown_model", f"claude-{ctx.token(length=8).lower()}-0"
     body = {**_everyday(ctx, 64), "model": name}
-    reply = ctx.target.messages(body, "用一个不存在的模型名", once=True)
+    reply = ctx.target.messages(body, "未知型号", once=True, fine=(400, 403, 404, 422, 503))
     kw = dict(observed={"status": reply.status, "model": (reply.message or {}).get("model")},
-              evidence=[reply.exchange])
+              expected={"status": "4xx"}, evidence=[reply.exchange])
     if reply.ok:
-        return anomaly(check, "major", f"根本没有 {name} 这个模型，它却照样回答了", **kw)
+        return anomaly(check, "major", f"请求不存在的 {name}，返回 200", **kw)
     # A gateway without a channel for a model often answers 503. That is still
     # a refusal: nothing was quietly put in its place.
     if reply.status == 0 or (reply.status in TRANSIENT and reply.status != 503):
-        return unknown(check, f"没有得到明确的答复（{reply.why()}）", **kw)
-    return passed(check, "报错了，没有偷偷换模型", **kw)
+        return unknown(check, f"响应不明确（{reply.why()}）", **kw)
+    return passed(check, f"返回 {reply.failure.http}", **kw)
+
+
+def _must_reject(ctx: Context, check: str, label: str, body: dict) -> Finding:
+    """One request with a value the documentation says is a 400."""
+    reply = ctx.target.messages(body, label, once=True, fine=(400,))
+    kw = dict(basis="documented", evidence=[reply.exchange], observed={"status": reply.status}, expected={"status": 400})
+    if reply.status == 400:
+        return passed(check, f"{label} 返回 400", **kw)
+    if reply.ok:
+        # Some gateways tidy up fields to help old clients, so on its own this
+        # is a warning and no proof of another model.
+        return anomaly(check, "minor", f"{label} 返回 200，应为 400", **kw)
+    return unknown(check, f"响应不明确（{reply.why()}）", **kw)
 
 
 def _param_rule(ctx: Context) -> Finding:
-    check, rejected = "param_rule", ctx.profile.rejected
+    rejected = ctx.profile.rejected
     if not rejected:
-        return skipped(check, "这个型号没有可以拿来测的特有反应")
-    reply = ctx.target.messages(_everyday(ctx, 4096, thinking=rejected), "发一个这个型号不支持的设置", once=True)
-    kw = dict(basis="documented", evidence=[reply.exchange], observed={"status": reply.status},
-              expected={"status": 400, "thinking": rejected["type"]})
-    if reply.status == 400:
-        return passed(check, f"报错了，{ctx.profile.name} 就该这样", **kw)
-    if reply.ok:
-        # Some gateways tidy up this field to help old clients, so on its own
-        # this is a clue and not proof of another model.
-        return anomaly(check, "minor", f"{ctx.profile.name} 本来会报错，它却照常回答。可能换了模型，也可能只是中转改了设置", **kw)
-    return unknown(check, f"没有得到明确的答复（{reply.why()}）", **kw)
+        return skipped("param_rule", "该型号没有可用于检测的专属约束")
+    return _must_reject(ctx, "param_rule", f"thinking.type={rejected['type']}", _everyday(ctx, 4096, thinking=rejected))
+
+
+def _effort(ctx: Context) -> Finding:
+    if not ctx.profile.effort:
+        return skipped("effort", "该型号不支持 effort 参数")
+    return _must_reject(ctx, "effort", f"effort={NO_SUCH_EFFORT}",
+                        _everyday(ctx, 1024, output_config={"effort": NO_SUCH_EFFORT}))
 
 
 # Read from the whole run ------------------------------------------------------
 
+OFFICIAL_ID = "官方格式"
+
+
 def _id_kind(message_id: str) -> str:
-    for start, name in (("msg_bdrk_", "Bedrock"), ("msg_vrtx_", "Vertex"), ("chatcmpl-", "OpenAI 格式"), ("gen-", "聚合平台")):
+    for start, name in (("msg_bdrk_", "Bedrock"), ("msg_vrtx_", "Vertex"), ("chatcmpl-", "OpenAI 格式"), ("gen-", "聚合平台格式")):
         if message_id.startswith(start):
             return name
     if re.fullmatch(r"msg_[0-9a-f]{20,}", message_id):  # official ones mix upper and lower case
-        return "自己编的格式"
+        return "自定义格式"
     if MESSAGE_ID.match(message_id):
-        return "官方格式"
+        return OFFICIAL_ID
     return "UUID" if re.fullmatch(r"(?:msg_)?[0-9a-f]{8}-?(?:[0-9a-f]{4}-?){3}[0-9a-f]{12}", message_id) else "其他格式"
 
 
-def identity(model: str, sent: Sent) -> Finding:
-    """The model name and the kind of message id in every reply."""
-    check = "model_echo"
-    names, kinds, evidence = Counter(), {}, []
+def model_name(model: str, sent: Sent) -> Finding:
+    check, names, wrong, right = "model_echo", Counter(), [], []
     for body, reply in sent:
-        if not reply.ok or body.get("model") != model:
+        name = (reply.message or {}).get("model")
+        if not reply.ok or body.get("model") != model or not isinstance(name, str) or not name:
             continue
-        name, message_id = (reply.message or {}).get("model"), (reply.message or {}).get("id")
-        if isinstance(name, str) and name:
-            names[name] += 1
-            # An alias may come back as its dated id, e.g. claude-haiku-4-5-20251001.
-            if name != model and not re.fullmatch(re.escape(model) + r"-\d{8}", name):
-                evidence.append(reply.exchange)
-        if isinstance(message_id, str):
+        names[name] += 1
+        # An alias may come back as its dated id, e.g. claude-haiku-4-5-20251001.
+        same = name == model or re.fullmatch(re.escape(model) + r"-\d{8}", name)
+        (right if same else wrong).append((reply.exchange, name))
+    kw = dict(observed={"models": dict(names)}, expected={"model": model}, evidence=[i for i, _ in wrong or right][:8])
+    if wrong:
+        return anomaly(check, "major", f"{sum(names.values())} 个响应中 {len(wrong)} 个为 {wrong[0][1][:80]}", **kw)
+    if not names:
+        return unknown(check, "响应未包含 model 字段", **kw)
+    return passed(check, f"{len(right)} 个响应均为 {right[0][1]}", **kw)
+
+
+def message_ids(sent: Sent) -> Finding:
+    """One kind of source for the whole run, and a kind a real source uses."""
+    check, kinds = "message_id", {}
+    for _, reply in sent:
+        message_id = (reply.message or {}).get("id")
+        if reply.ok and isinstance(message_id, str):
             kinds.setdefault(_id_kind(message_id), []).append(reply.exchange)
     pool = any(name.startswith(POOL_HEADERS) for _, reply in sent for name in reply.headers)
-    kw = dict(observed={"models": dict(names), "id_formats": {k: len(ids) for k, ids in kinds.items()},
-                        "subscription_headers": pool}, expected={"model": model})
-    if evidence:
-        wrong = next(n for n in names if n != model)
-        return anomaly(check, "major", f"选的是 {model}，返回里写的是 {wrong[:80]}", evidence=evidence[:8], **kw)
-    if not names:
-        return unknown(check, "返回里没有写模型名", evidence=[reply.exchange for _, reply in sent[:1]], **kw)
+    kw = dict(basis="heuristic", observed={"formats": {k: len(ids) for k, ids in kinds.items()}, "subscription_headers": pool},
+              evidence=[ids[0] for ids in kinds.values()] if len(kinds) > 1 else [i for ids in kinds.values() for i in ids][:8])
+    if not kinds:
+        return unknown(check, "响应未包含 id 字段", **kw)
+    detail = "、".join(f"{k} {len(ids)} 个" for k, ids in kinds.items())
     if len(kinds) > 1:
-        return anomaly(check, "minor", "模型名没错，但回答的编号有 " + "、".join(f"{k} {len(ids)} 次" for k, ids in kinds.items())
-                       + "，说明有些请求转到了别处", basis="heuristic", evidence=[ids[0] for ids in kinds.values()], **kw)
-    tail = "。从返回信息看，后面接的是订阅账号" if pool else ""
-    return passed(check, f"{sum(names.values())} 次都是 {next(iter(names))}{tail}", evidence=[sent[0][1].exchange], **kw)
+        return anomaly(check, "minor", f"格式混杂：{detail}", **kw)
+    if next(iter(kinds)) not in (OFFICIAL_ID, "Bedrock", "Vertex"):
+        return anomaly(check, "minor", detail, **kw)
+    return passed(check, detail + ("；响应头显示上游为订阅账号" if pool else ""), **kw)
 
 
 PROMOTION = re.compile(r"https?://[^\s)>\]\"'，。]+|\bt\.me/\w+|QQ ?群|微信|加群|公众号|优惠码|折扣码", re.I)
@@ -185,21 +237,47 @@ def extras(sent: Sent) -> Finding:
             found |= extra
             evidence.append(reply.exchange)
     if not looked:
-        return unknown(check, "没有可以翻看的回答")
+        return unknown(check, "没有可供检索的回答")
     kw = dict(basis="heuristic", evidence=evidence[:8], observed={"answers": looked, "extras": sorted(found)[:8]})
     if found:
-        return anomaly(check, "major", f"{len(evidence)} 个回答里多了没问过的内容：{'、'.join(sorted(found)[:3])[:160]}", **kw)
-    return passed(check, f"翻了 {looked} 个回答，没有", **kw)
+        return anomaly(check, "major", f"{looked} 个回答中 {len(evidence)} 个包含 {'、'.join(sorted(found)[:3])[:160]}", **kw)
+    return passed(check, f"检索 {looked} 个回答，未发现", **kw)
 
 
-def speed(sent: Sent, stream: Reply | None) -> Finding:
+def errors(sent: Sent) -> Finding:
+    """The shape of every refusal. SDKs read these fields to pick an exception."""
+    check, bad, own, looked = "error_format", [], set(), []
+    for _, reply in sent:
+        if not reply.failure or not 400 <= reply.failure.http < 500:
+            continue
+        looked.append(reply.exchange)
+        error = (reply.message or {}).get("error")
+        inner = error if isinstance(error, dict) else {}
+        kind = inner.get("type")
+        if (reply.message or {}).get("type") != "error" or not (isinstance(kind, str) and kind and isinstance(inner.get("message"), str)):
+            bad.append(reply.exchange)
+        elif kind not in BY_TYPE:
+            own.add(kind[:60])
+    kw = dict(basis="documented", evidence=(bad or looked)[:8], observed={"replies": len(looked), "malformed": len(bad),
+                                                                          "own_types": sorted(own)[:5]})
+    if not looked:
+        return unknown(check, "本次没有 4xx 响应", **kw)
+    if bad:
+        return anomaly(check, "minor", f"{len(looked)} 个 4xx 响应中 {len(bad)} 个结构不符", **kw)
+    return passed(check, f"{len(looked)} 个 4xx 响应结构完整" + (f"；error.type 含自定义值 {'、'.join(sorted(own)[:2])}" if own else ""), **kw)
+
+
+def speed(sent: Sent, stream: Reply | None) -> list[Finding]:
     waits = [r.response.ttfb_ms for _, r in sent if r.ok and r.response]
-    if not waits:
-        return unknown("latency", "没有成功的请求，测不出来")
-    observed = {"median_ms": int(median(waits)), "max_ms": max(waits), "samples": len(waits)}
-    detail = f"{median(waits) / 1000:.1f} 秒开始回答"
-    if stream is not None and stream.tokens("output_tokens") and stream.response and stream.response.total_ms > 0:
-        rate = stream.tokens("output_tokens") / (stream.response.total_ms / 1000)
-        observed["tokens_per_s"] = round(rate, 1)
-        detail += f"，每秒约 {rate:.0f} token"
-    return info("latency", detail, observed=observed, evidence=[stream.exchange] if stream else [])
+    first = info("ttfb", f"中位数 {median(waits) / 1000:.1f} 秒，最长 {max(waits) / 1000:.1f} 秒",
+                 observed={"median_ms": int(median(waits)), "max_ms": max(waits), "samples": len(waits)}) \
+        if waits else skipped("ttfb", "没有成功的请求")
+    timed = stream.response if stream is not None and stream.ok and stream.events else None
+    span = timed.total_ms - timed.ttfb_ms if timed else 0
+    count = stream.tokens("output_tokens") if timed else 0
+    # Text that arrives all at once says nothing about how fast it was written.
+    if not count or span < AT_ONCE_MS:
+        return [first, skipped("throughput", "没有可用于测速的流式响应")]
+    rate = count / (span / 1000)
+    return [first, info("throughput", f"{rate:.0f} token/秒（{count} token，{span / 1000:.1f} 秒）", evidence=[stream.exchange],
+                        observed={"tokens_per_s": round(rate, 1), "output_tokens": count, "span_ms": span})]

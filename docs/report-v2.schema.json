@@ -1,13 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "relay-audit report, schema_version 1",
+  "title": "relay-audit report, schema_version 2",
   "type": "object",
   "required": ["schema", "schema_version", "tool_version", "started_at", "finished_at", "target", "mode",
-               "official_comparison", "rules", "prompt_bank", "seed", "aborted", "headline", "dimensions",
+               "rules", "prompt_bank", "seed", "aborted", "stopped_early", "headline", "trouble", "dimensions",
                "findings", "requests", "usage", "exchanges", "notice"],
   "properties": {
     "schema": {"const": "relay-audit/report"},
-    "schema_version": {"const": 1},
+    "schema_version": {"const": 2},
     "tool_version": {"type": "string"},
     "started_at": {"type": "string"},
     "finished_at": {"type": "string"},
@@ -18,8 +18,7 @@
                      "model": {"type": "string"}, "model_name": {"type": "string"}}
     },
     "mode": {"enum": ["standard", "deep"]},
-    "official_comparison": {"type": "boolean"},
-    "rules": {"type": "object", "required": ["recorded", "snapshot", "calibrated"]},
+    "rules": {"type": "object", "required": ["documented", "measured"]},
     "prompt_bank": {"type": "string"},
     "seed": {"type": "string"},
     "aborted": {
@@ -36,16 +35,28 @@
       "properties": {"verdict": {"enum": ["anomaly", "minor", "clean", "unverified", "unreachable"]},
                      "title": {"type": "string"}, "summary": {"type": "string"}}
     },
+    "trouble": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["kind", "name", "means", "todo", "count", "status", "said", "recovered", "evidence"],
+        "properties": {
+          "kind": {"type": "string"}, "name": {"type": "string"}, "means": {"type": "string"}, "todo": {"type": "string"},
+          "status": {"type": "array"}, "said": {"type": "array", "items": {"type": "string"}},
+          "recovered": {"type": "boolean"}, "evidence": {"type": "array", "items": {"type": "string"}}
+        }
+      }
+    },
     "dimensions": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "name", "about", "status", "text", "counts"],
+        "required": ["id", "number", "name", "about", "status", "counts"],
         "properties": {
           "id": {"enum": ["authenticity", "injection", "billing", "capability", "features", "performance"]},
-          "status": {"enum": ["pass", "anomaly", "minor", "gaps", "info", "unknown", "skipped"]},
-          "text": {"type": "string"},
-          "counts": {"type": "object", "required": ["pass", "anomaly", "unknown", "info", "skipped"]}
+          "number": {"type": "string"},
+          "status": {"enum": ["pass", "fail", "warn", "gap", "unknown", "info", "skipped"]},
+          "counts": {"type": "object", "required": ["pass", "fail", "warn", "gap", "unknown", "info", "skipped"]}
         }
       }
     },
@@ -53,34 +64,38 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "dimension", "title", "what", "problem", "verdict", "severity", "detail", "basis",
-                     "basis_name", "observed", "expected", "advice", "evidence"],
+        "required": ["id", "number", "dimension", "title", "result", "severity", "detail", "standard", "method",
+                     "problem", "advice", "basis", "observed", "expected", "evidence"],
         "properties": {
           "id": {"type": "string"},
-          "problem": {"type": "string"},
-          "verdict": {"enum": ["pass", "anomaly", "unknown", "info", "skipped"]},
+          "number": {"type": "string"},
+          "result": {"enum": ["pass", "fail", "warn", "gap", "unknown", "info", "skipped"]},
           "severity": {"enum": ["critical", "major", "minor", null]},
           "detail": {"type": "string"},
-          "basis": {"enum": ["official_live", "documented", "snapshot", "observed", "heuristic"]},
+          "standard": {"type": "string"},
+          "method": {"type": "string"},
+          "problem": {"type": "string"},
+          "advice": {"type": "string"},
+          "basis": {"enum": ["documented", "measured", "observed", "heuristic"]},
           "evidence": {"type": "array", "items": {"type": "string"}}
         }
       }
     },
-    "requests": {"type": "object", "required": ["target", "official", "cap"]},
+    "requests": {"type": "object", "required": ["sent", "cap"]},
     "usage": {"type": "object", "required": ["input_tokens", "output_tokens"]},
     "exchanges": {
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["id", "side", "purpose", "request", "response", "error"],
+        "required": ["id", "purpose", "request", "response", "error", "failure"],
         "properties": {
           "id": {"type": "string"},
-          "side": {"enum": ["target", "official"]},
           "purpose": {"type": "string"},
           "request": {"type": "object", "required": ["method", "path", "headers", "body", "sha256"]},
           "response": {"type": ["object", "null"],
                        "required": ["status", "headers", "body", "size", "truncated", "ttfb_ms", "total_ms"]},
-          "error": {"type": ["string", "null"]}
+          "error": {"type": ["string", "null"]},
+          "failure": {"type": ["object", "null"], "required": ["kind", "name"]}
         }
       }
     },

@@ -47,18 +47,18 @@ class Transcript:
     def __init__(self):
         self.exchanges: list[dict] = []
 
-    def add(self, *, side: str, purpose: str, path: str, headers: dict, body: dict,
-            response=None, text: str = "", error: str | None = None) -> str:
+    def add(self, *, purpose: str, path: str, headers: dict, body: dict,
+            response=None, text: str = "", error: str | None = None, failure=None) -> str:
         raw_body = json.dumps(body, ensure_ascii=False)
         request_headers = {k: ("[redacted]" if k.lower() in SECRET_HEADERS else v)
                            for k, v in headers.items()}
         entry = {
-            "side": side,
             "purpose": purpose,
             "request": {"method": "POST", "path": path, "headers": request_headers,
                         "body": clip_json(body), "sha256": digest(raw_body)},
             "response": None,
             "error": error,
+            "failure": {"kind": failure.kind, "name": failure.name} if failure else None,
         }
         if response is not None:
             entry["response"] = {
@@ -66,8 +66,6 @@ class Transcript:
                 "body": clip(text), "size": len(response.body), "truncated": response.truncated,
                 "ttfb_ms": response.ttfb_ms, "total_ms": response.total_ms,
             }
-        prefix = "T" if side == "target" else "O"
-        count = sum(1 for e in self.exchanges if e["side"] == side) + 1
-        entry = {"id": f"{prefix}{count:02d}", **entry}
+        entry = {"id": f"T{len(self.exchanges) + 1:02d}", **entry}
         self.exchanges.append(entry)
         return entry["id"]

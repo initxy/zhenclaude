@@ -3,15 +3,16 @@ where a gateway that rewrites requests or rotates accounts loses things."""
 
 from collections.abc import Iterator
 
+from ..baselines import expected_input
 from ..material import ledger, record
 from ..session import Reply
 from ..verdict import Finding, anomaly, passed, skipped, unknown
-from . import Context, tolerance
-from .billing import NO_RULE, NO_USAGE, cache_usage
+from . import Context
+from .billing import NO_RULE, NO_USAGE, cache_usage, counted
 
 ROUNDS = 4
 MARK = {"type": "ephemeral"}
-LONG_WORDS = 36_000  # roughly 50 thousand tokens
+LONG_WORDS = 36_000  # about 65 thousand tokens, 50 thousand on older models
 
 
 def run(ctx: Context) -> Iterator[Finding]:
@@ -34,17 +35,19 @@ def _chat(ctx: Context) -> list[Finding]:
         block = {"type": "text", "text": question}
         body = ctx.body([{**block, "cache_control": MARK}], max_tokens=2048, system=system, metadata={"user_id": session})
         body["messages"] = messages + body["messages"]
-        reply = ctx.target.messages(body, f"连续聊天第 {turn} 轮")
+        reply = ctx.target.messages(body, f"多轮对话 · 第 {turn} 轮")
         replies.append(reply)
+        if turn == 1:
+            counted(ctx, reply, system[0]["text"], question)
         if not reply.ok:
-            why, evidence = f"聊到第 {turn} 轮没有成功（{reply.why()}）", [r.exchange for r in replies]
+            why, evidence = f"第 {turn} 轮请求未成功（{reply.why()}）", [r.exchange for r in replies]
             return [unknown(c, why, evidence=evidence) for c in ("cache_multiturn", "history")]
         # Only the text goes back, so a lost thinking block cannot be what
         # breaks the cache. Old breakpoints are dropped: four is the limit.
         messages = messages + [{"role": "user", "content": [block]},
                                {"role": "assistant", "content": [{"type": "text", "text": reply.text or "OK"}]}]
     cache = _chat_cache(replies) if minimum else skipped("cache_multiturn", NO_RULE)
-    return [cache, _memory(ctx, replies, number, body)]
+    return [cache, _memory(replies, number, messages[:-2])]
 
 
 def _chat_cache(replies: list[Reply]) -> Finding:
@@ -56,27 +59,27 @@ def _chat_cache(replies: list[Reply]) -> Finding:
     if not any(r.total_input for r in replies):
         return unknown(check, NO_USAGE, **kw)
     if hits == later:
-        return passed(check, f"后 {later} 轮都用上了缓存", **kw)
+        return passed(check, f"第 2–{ROUNDS} 轮全部命中", **kw)
     if not any(u["write"] or u["read"] for u in rounds):
-        return anomaly(check, "minor", "从头到尾都没有缓存", **kw)
-    return anomaly(check, "major" if hits < later / 2 else "minor",
-                   f"后 {later} 轮里只有 {hits} 轮用上了缓存，其余的按原价重算", **kw)
+        return anomaly(check, "minor", "已设置 cache_control，但写入与读取均为 0", **kw)
+    return anomaly(check, "major" if hits < later / 2 else "minor", f"第 2–{ROUNDS} 轮命中 {hits}/{later}", **kw)
 
 
-def _memory(ctx: Context, replies: list[Reply], number: str, body: dict) -> Finding:
+def _memory(replies: list[Reply], number: str, history: list[dict]) -> Finding:
+    """A model may overlook something, so a poor answer alone decides nothing.
+    But every earlier round has to show in the number of input tokens."""
     check, reply, evidence = "history", replies[-1], [replies[0].exchange, replies[-1].exchange]
     if number in reply.text:
-        return passed(check, "还记得第一轮说的订单号", evidence=evidence)
-    blocked = reply.no_answer()
-    if blocked:
-        return unknown(check, blocked, evidence=evidence)
-    kw = dict(observed={"reply": reply.text[:200]}, expected={"contains": number}, evidence=evidence)
-    if ctx.official:
-        control = ctx.official.messages(body, "官方对照：连续聊天最后一轮")
-        evidence.append(control.exchange)
-        if number in control.text:
-            return anomaly(check, "major", "忘了第一轮说的订单号，发给官方就记得", basis="official_live", **kw)
-    return unknown(check, "没说出第一轮的订单号，但没有别的证据", **kw)
+        return passed(check, "第 4 轮正确引用首轮订单号", evidence=evidence)
+    kw = dict(observed={"reply": reply.text[:200], "input_tokens": [r.total_input for r in replies]},
+              expected={"contains": number}, evidence=evidence)
+    start = replies[0].total_input
+    # The first question is part of both rounds. No tokenizer needs more than
+    # six characters a token for text like this.
+    added = sum(len(m["content"][0]["text"]) for m in history[1:]) // 6
+    if start and reply.total_input and reply.total_input < start + added:
+        return anomaly(check, "major", f"未引用首轮订单号，且输入用量没有随历史增长（首轮 {start:,}，第 4 轮 {reply.total_input:,}）", **kw)
+    return unknown(check, reply.no_answer() or "未引用首轮订单号，但输入用量正常", **kw)
 
 
 def _long(ctx: Context) -> Finding:
@@ -87,26 +90,22 @@ def _long(ctx: Context) -> Finding:
         count += len(lines[-1].split())
     for share, label in zip((0.03, 0.5, 0.97), labels):
         lines[int(len(lines) * share)] += f" The pallet label is {label}."
-    body = ctx.body("\n".join(lines) + "\n\n" + ctx.bank.ask("records", ctx.rng), max_tokens=4096)
-    reply = ctx.target.messages(body, "读一篇长文章")
-    evidence, expected = [reply.exchange], None
+    text = "\n".join(lines) + "\n\n" + ctx.bank.ask("records", ctx.rng)
+    reply = ctx.target.messages(ctx.body(text, max_tokens=4096), "长上下文 · 检索 3 处标签")
+    evidence, expected = [reply.exchange], expected_input(ctx.cfg.model, text)
+    # Without a measured rate: a word is one token or more, whatever the tokenizer.
+    floor = int(expected * 0.9) if expected else count
     if not reply.ok:
         if reply.status in (400, 413):
-            return anomaly(check, "major", f"约 5 万 token 就被拒绝了（{reply.why()}），官方能接受的长得多",
-                           basis="documented", evidence=evidence)
-        return unknown(check, f"请求没有成功（{reply.why()}）", evidence=evidence)
-    if ctx.official:
-        expected, exchange = ctx.official.count_tokens(body, "官方计数：长文章")
-        evidence.append(exchange)
+            return anomaly(check, "major", f"约 {(expected or count) / 10_000:.1f} 万 token 的请求{reply.failure.answered()}", basis="documented", evidence=evidence)
+        return unknown(check, f"请求未成功（{reply.why()}）", evidence=evidence)
     found = [label for label in labels if label in reply.text]
     kw = dict(observed={"input_tokens": reply.total_input, "found": len(found)}, evidence=evidence,
-              expected={"input_tokens": expected, "found": 3}, basis="official_live" if expected else "heuristic")
-    # A word is at least one token, whatever the tokenizer.
-    floor = expected - tolerance(expected) if expected else count
-    if 0 < reply.total_input < floor:
-        lost = "、".join(p for p, label in zip(("开头", "中间", "结尾"), labels) if label not in found)
-        return anomaly(check, "major", f"发了{f' {expected}' if expected else f'至少 {count}'} 个 token，只收到 {reply.total_input} 个"
-                                       + (f"，{lost}没读到" if lost else ""), **kw)
+              expected={"input_tokens": f">= {floor}", "found": 3}, basis="measured" if expected else "heuristic")
     if len(found) == 3:
-        return passed(check, "开头、中间、结尾都读到了", **kw)
-    return unknown(check, reply.no_answer() or f"长度没少，但 3 处只找到 {len(found)} 处，可能是它漏看了", **kw)
+        counted(ctx, reply, text)
+        return passed(check, f"首、中、尾标签全部找到，输入 {reply.total_input:,} token", **kw)
+    if 0 < reply.total_input < floor:
+        lost = "、".join(p for p, label in zip(("首部", "中部", "尾部"), labels) if label not in found)
+        return anomaly(check, "major", f"应不少于 {floor:,} token，仅收到 {reply.total_input:,}；{lost}标签缺失", **kw)
+    return unknown(check, reply.no_answer() or f"输入用量正常，但标签仅找到 {len(found)}/3", **kw)

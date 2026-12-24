@@ -31,6 +31,7 @@ OPTIONAL = {
     "name": (),
     "recall": (),
     "records": ("PLT-",),
+    "summary": (),
 }
 
 BUILTIN = {
@@ -66,6 +67,10 @@ BUILTIN = {
     "records": [
         "Three of the notes above mention a pallet label that starts with PLT-. Which labels are they?",
         "上面的记录里有三条提到了以 PLT- 开头的托盘标签，分别是哪三个？",
+    ],
+    "summary": [
+        "Could you turn the notes above into a summary for our weekly stock meeting?",
+        "Please write a short report on the notes above, store by store.",
     ],
 }
 

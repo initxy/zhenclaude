@@ -1,4 +1,4 @@
-"""A local stand-in for the official API and for relays with known faults.
+"""Local stand-ins for relays, honest ones and ones with known faults.
 
 The upstream follows Anthropic's documented rules for token usage, prompt
 caching, signed thinking blocks and errors. A relay forwards to it and may
@@ -35,7 +35,7 @@ class SimRelay:
                  fallback_model="", calls_itself="", strip_thinking=False, forge_signature=False, old_signatures=0,
                  foreign_ids=0, pool_headers=False, accounts=1, inflate=1.0, inflate_cache=1.0, auto_cache=False,
                  force_1h=False, rename_tools=False, equal_chunks=False, lose_chunks=False, replay_responses=False,
-                 advert="", ignore_system=False, forget=False, least_output=0, flat_effort=False, keep_words=0,
+                 advert="", ignore_system=False, forget=False, least_output=0, inflate_output=1.0, flat_effort=False, keep_words=0,
                  no_builtin_tools=False, no_media=False, plain_errors=False, hold_after=0, busy_after=0, greets_by_itself=False,
                  fold_system=False, stock_answer=""):
         self.upstream, self.key = upstream, key
@@ -108,12 +108,11 @@ class SimRelay:
                 if isinstance(message["content"], list):
                     message["content"] = [b for b in message["content"] if b.get("type") != "thinking"] \
                         or [{"type": "text", "text": "…"}]
-        if (o["auto_cache"] or o["force_1h"]) and body.get("system"):
-            if isinstance(body["system"], str):
-                body["system"] = [{"type": "text", "text": body["system"]}]
-            mark = body["system"][-1]
-            if o["auto_cache"] or mark.get("cache_control"):
-                mark["cache_control"] = {"type": "ephemeral", **({"ttl": "1h"} if o["force_1h"] else {})}
+        for owner, field in ((body, "system"), (body["messages"][-1], "content")):
+            blocks = blocks_of(owner.get(field)) if o["auto_cache"] or o["force_1h"] else []
+            if blocks and (o["auto_cache"] or blocks[-1].get("cache_control")) and blocks[-1]["type"] == "text":
+                blocks[-1]["cache_control"] = {"type": "ephemeral", **({"ttl": "1h"} if o["force_1h"] else {})}
+                owner[field] = blocks
         if o["rename_tools"]:
             for tool in body.get("tools") or []:
                 if not tool.get("type"):
@@ -149,6 +148,7 @@ class SimRelay:
             reply["usage"][name] = int(reply["usage"][name] * o["inflate"])
         for name in ("cache_creation_input_tokens", "cache_read_input_tokens"):
             reply["usage"][name] = int(reply["usage"][name] * o["inflate_cache"])
+        reply["usage"]["output_tokens"] = int(reply["usage"]["output_tokens"] * o["inflate_output"])
         self.seen[cache_key] = copy.deepcopy(reply)
         return status, reply
 
@@ -230,7 +230,6 @@ PRESETS = {
     "swapped": {"swap_model": "claude-sonnet-4-6", "fallback_model": "claude-haiku-4-5"},
     "forged": {"forge_signature": True, "plain_errors": True},
     "pooled": {"accounts": 3, "pool_headers": True, "force_1h": True},
-    "diluted": {"swap_model": "claude-sonnet-4-6", "swap_every": 4},
     "messy": {"inject_system": HIDDEN, "accounts": 3, "pool_headers": True, "force_1h": True,
               "equal_chunks": True, "plain_errors": True, "no_builtin_tools": True, "least_output": 1024},
 }
@@ -266,17 +265,11 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python -m relayaudit.sim", description="本地模拟中转，用于开发和演示")
     parser.add_argument("--port", type=int, default=8901)
     parser.add_argument("--preset", choices=sorted(PRESETS), default="honest")
-    parser.add_argument("--official-port", type=int, help="同时在这个端口提供模拟的官方接口")
     parser.add_argument("--delay", type=float, default=0.2, help="每个响应的延迟（秒）")
     args = parser.parse_args(argv)
-    upstream = SimUpstream()
-    if args.official_port:
-        official = serve(upstream, args.official_port, args.delay)
-        threading.Thread(target=official.serve_forever, daemon=True).start()
-        print(f"模拟官方接口：http://127.0.0.1:{args.official_port}")
     print(f"模拟中转（{args.preset}）：http://127.0.0.1:{args.port}  任意 Key 都可以")
     try:
-        serve(SimRelay(upstream, **PRESETS[args.preset]), args.port, args.delay).serve_forever()
+        serve(SimRelay(SimUpstream(), **PRESETS[args.preset]), args.port, args.delay).serve_forever()
     except KeyboardInterrupt:
         return 0
 

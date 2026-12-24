@@ -5,10 +5,10 @@ from relayaudit.redact import PLACEHOLDER, Redactor
 
 class TestRedactor(unittest.TestCase):
     def test_replaces_every_secret(self):
-        redactor = Redactor(["sk-target-1234", "sk-official-5678"])
-        text = "target sk-target-1234 and official sk-official-5678"
+        redactor = Redactor(["sk-target-1234", "sk-second-5678"])
+        text = "target sk-target-1234 and second sk-second-5678"
         self.assertEqual(redactor.text(text),
-                         f"target {PLACEHOLDER} and official {PLACEHOLDER}")
+                         f"target {PLACEHOLDER} and second {PLACEHOLDER}")
 
     def test_longest_secret_first(self):
         redactor = Redactor(["sk-x", "sk-x-long"])

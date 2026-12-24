@@ -13,16 +13,15 @@ from relayaudit.session import Session
 from relayaudit.sim import PRESETS, SimClient, SimRelay, SimUpstream
 from relayaudit.transcript import Transcript
 
-KEY, OFFICIAL = "sk-target-secret-1", "sk-official-secret-1"
+KEY = "sk-target-secret-1"
+PROBLEMS = ("fail", "warn", "gap")
 
 
-def audit(faults=None, *, model="claude-opus-5-6", official=True, mode="standard", seed=1, target=None, **kw):
+def audit(faults=None, *, model="claude-opus-5-6", mode="standard", seed=1, target=None, **kw):
     """Run one audit; `faults` is a preset name or SimRelay options."""
-    upstream = SimUpstream(seed)
     options = PRESETS[faults] if isinstance(faults, str) else faults or {}
-    client = target or SimClient(SimRelay(upstream, **options))
-    cfg = build("https://relay.example", KEY, model, mode=mode, official_key=OFFICIAL if official else None)
-    return run_audit(cfg, target_client=client, official_client=SimClient(upstream), seed=seed,
+    client = target or SimClient(SimRelay(SimUpstream(seed), **options))
+    return run_audit(build("https://relay.example", KEY, model, mode=mode), client=client, seed=seed,
                      sleep=lambda s: None, **kw)
 
 
@@ -30,12 +29,12 @@ def finding(report, check):
     return next(f for f in report["findings"] if f["id"] == check)
 
 
-def verdicts(report):
-    return {f["id"]: f["verdict"] for f in report["findings"]}
+def results(report):
+    return {f["id"]: f["result"] for f in report["findings"]}
 
 
-def anomalies(report):
-    return {f["id"] for f in report["findings"] if f["verdict"] == "anomaly"}
+def problems(report):
+    return {f["id"] for f in report["findings"] if f["result"] in PROBLEMS}
 
 
 class Scripted:
@@ -60,14 +59,7 @@ def message(text=None, *, model="claude-opus-5-6", stop="end_turn", content=None
         "stop_reason": stop, "usage": {"input_tokens": 10, "output_tokens": 5, **usage}}
 
 
-def context(endpoint, *, model="claude-opus-5-6", official=None, seed=1):
-    cfg = build("https://relay.example", KEY, model, official_key=OFFICIAL if official else None)
-    budget, log = RequestBudget(60, 600), Transcript()
-
-    def session(side, end, key):
-        return Session(side, SimClient(end), key, budget, log, sleep=lambda s: None)
-
-    return Context(cfg, profile_for(model), session("target", endpoint, KEY),
-                   session("official", official, OFFICIAL) if official else None,
-                   PromptBank.builtin(), random.Random(seed))
-
+def context(endpoint, *, model="claude-opus-5-6", mode="standard", seed=1):
+    cfg = build("https://relay.example", KEY, model, mode=mode)
+    session = Session(SimClient(endpoint), KEY, RequestBudget(60, 600), Transcript(), sleep=lambda s: None)
+    return Context(cfg, profile_for(model), session, PromptBank.builtin(), random.Random(seed))

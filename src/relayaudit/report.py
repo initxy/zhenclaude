@@ -1,49 +1,72 @@
 """Render the report dict for people: a terminal view and a Markdown view.
 The JSON report is the dict itself."""
 
-VERDICT_NAMES = {"pass": "正常", "anomaly": "有问题", "unknown": "看不出来", "info": "仅记录", "skipped": "没测"}
-SEVERITY_NAMES = {"critical": "严重", "major": "明显", "minor": "轻微"}
-ICONS = {"pass": "✓", "anomaly": "✗", "unknown": "?", "info": "·", "skipped": "-"}
+RESULT_NAMES = {"pass": "通过", "fail": "不通过", "warn": "警告", "gap": "不支持", "unknown": "无法判定", "info": "记录",
+                "skipped": "未检测"}
 MODE_NAMES = {"standard": "普通", "deep": "深度"}
-
-
-def is_gap(finding: dict) -> bool:
-    return finding["dimension"] == "features" and finding["verdict"] == "anomaly"
+PROBLEMS = ("fail", "warn", "gap")
 
 
 def _meta(report: dict) -> list[str]:
-    usage, requests = report["usage"], report["requests"]
-    return [
-        f"接口 {report['target']['host']}    模型 {report['target']['model']}    {MODE_NAMES[report['mode']]}检测",
-        f"{'有' if report['official_comparison'] else '没有'}官方核对    发了 {requests['target']} 次请求    "
-        f"用掉 token：输入 {usage['input_tokens']}，输出 {usage['output_tokens']}",
-    ]
+    usage = report["usage"]
+    return [f"接口：{report['target']['host']}", f"型号：{report['target']['model']}",
+            f"模式：{MODE_NAMES[report['mode']]}检测，{report['requests']['sent']} 次请求",
+            f"用量：输入 {usage['input_tokens']:,}，输出 {usage['output_tokens']:,} token",
+            f"时间：{report['finished_at']}"]
 
 
-def _calibration(report: dict) -> str | None:
+def _rules(report: dict) -> str:
     rules = report["rules"]
-    if rules["calibrated"]:
-        return None
-    return f"判断标准来自官方文档（{rules['recorded']}），还没有用真实的官方接口校准过，可能有误判。"
+    return f"判定标准：官方文档（{rules['documented']}）与实测基准（{rules['measured']}）。{report['notice']}"
+
+
+def _trouble(report: dict) -> list[tuple[str, list[str]]]:
+    """(what went wrong, how often and with which code; the lines below it)."""
+    shown = []
+    for t in report["trouble"]:
+        if t["recovered"]:
+            continue
+        code = f"，状态码 {'、'.join(map(str, t['status']))}" if t["status"] else ""
+        shown.append((f"{t['name']}（{t['count']} 次{code}）",
+                      [t["means"], f"处理：{t['todo']}", *(f"返回原文：{said}" for said in t["said"])]))
+    return shown
+
+
+def _score(dimension: dict) -> str:
+    counts = dimension["counts"]
+    judged = sum(counts[k] for k in ("pass", "fail", "warn", "gap", "unknown"))
+    return f"{counts['pass']}/{judged} 通过" if judged else RESULT_NAMES[dimension["status"]]
+
+
+def _groups(report: dict) -> list[tuple[dict, list[dict], list[dict]]]:
+    """(dimension, what ran, what did not)."""
+    groups = []
+    for dimension in report["dimensions"]:
+        items = [f for f in report["findings"] if f["dimension"] == dimension["id"]]
+        groups.append((dimension, [f for f in items if f["result"] != "skipped"], [f for f in items if f["result"] == "skipped"]))
+    return groups
+
+
+def _problems(report: dict) -> list[dict]:
+    return sorted((f for f in report["findings"] if f["result"] in PROBLEMS), key=lambda f: PROBLEMS.index(f["result"]))
 
 
 def render_text(report: dict) -> str:
     head = report["headline"]
     lines = [head["title"], head["summary"], "", *_meta(report), ""]
-    for dimension in report["dimensions"]:
-        items = [f for f in report["findings"] if f["dimension"] == dimension["id"]]
-        lines.append(f"【{dimension['name']}】{dimension['text']}")
-        for f in items:
-            if f["verdict"] == "skipped":
-                continue
-            severity = "[用不了] " if is_gap(f) else f"[{SEVERITY_NAMES[f['severity']]}] " if f["severity"] else ""
-            evidence = f"  请求 {' '.join(f['evidence'])}" if f["evidence"] else ""
-            lines.append(f"  {ICONS[f['verdict']]} {f['title']}：{severity}{f['detail']}{evidence}")
-        skipped = [f["title"] for f in items if f["verdict"] == "skipped"]
-        if skipped:
-            lines.append(f"  - 没测：{'、'.join(skipped)}")
+    for name, about in _trouble(report):
+        lines += [f"! {name}", *(f"  {line}" for line in about), ""]
+    for dimension, ran, left in _groups(report):
+        lines.append(f"{dimension['number']}  {dimension['name']}（{_score(dimension)}）")
+        for f in ran:
+            evidence = f"  [{' '.join(f['evidence'])}]" if f["evidence"] else ""
+            lines.append(f"  {f['number']:<4} {RESULT_NAMES[f['result']]}  {f['title']}：{f['detail']}{evidence}")
+            if f["result"] in PROBLEMS:
+                lines.append(f"       标准：{f['standard']}")
+        if left:
+            lines.append(f"       未检测：{'、'.join(f['title'] for f in left)}")
         lines.append("")
-    lines += [note for note in (_calibration(report), report["notice"]) if note]
+    lines.append(_rules(report))
     return "\n".join(lines)
 
 
@@ -53,22 +76,21 @@ def _cell(text: str) -> str:
 
 
 def render_markdown(report: dict) -> str:
-    head, anomalies = report["headline"], [f for f in report["findings"]
-                                             if f["verdict"] == "anomaly" and not is_gap(f)]
-    missing = [f for f in report["findings"] if is_gap(f)]
-    lines = [f"# {head['title']}", "", _cell(head["summary"]), "", *(f"- {_cell(m)}" for m in _meta(report)),
-             f"- 完成时间 {report['finished_at']}", ""]
-    if anomalies:
-        lines += ["## 问题", ""]
-        for f in anomalies:
-            lines += [f"### {f['problem']}（{SEVERITY_NAMES[f['severity']]}）", "", _cell(f["detail"]), "",
-                      f"- 依据：{f['basis_name']}", f"- 对应的请求：{'、'.join(f['evidence']) or '无'}",
-                      f"- 建议：{f['advice']}", ""]
-    if missing:
-        lines += ["## 用不了的官方功能", "", *(f"- {f['problem']}：{_cell(f['detail'])}" for f in missing), ""]
-    lines += ["## 全部项目", "", "| 分类 | 项目 | 结果 | 说明 |", "| --- | --- | --- | --- |"]
-    names = {d["id"]: d["name"] for d in report["dimensions"]}
-    lines += [f"| {names[f['dimension']]} | {f['title']} | {'用不了' if is_gap(f) else VERDICT_NAMES[f['verdict']]} | {_cell(f['detail'])} |"
-              for f in report["findings"]]
-    lines += ["", *(f"> {note}" for note in (_calibration(report), report["notice"]) if note)]
+    head, problems = report["headline"], _problems(report)
+    lines = [f"# {head['title']}", "", _cell(head["summary"]), "", *(f"- {_cell(m)}" for m in _meta(report)), ""]
+    for name, about in _trouble(report):
+        lines += [f"## 检测过程中的错误：{name}", "", *(f"- {_cell(line)}" for line in about), ""]
+    if problems:
+        lines += ["## 问题", "", "| 编号 | 结论 | 问题 | 实测 | 标准 | 处理建议 |", "| --- | --- | --- | --- | --- | --- |"]
+        lines += [f"| {f['number']} | {RESULT_NAMES[f['result']]} | {f['problem']} | {_cell(f['detail'])} | {f['standard']} | {f['advice']} |"
+                  for f in problems]
+        lines.append("")
+    lines += ["## 检测明细", ""]
+    for dimension, ran, left in _groups(report):
+        lines += [f"### {dimension['number']} {dimension['name']}（{_score(dimension)}）", "",
+                  "| 编号 | 检测项 | 结果 | 实测 | 标准 | 请求 |", "| --- | --- | --- | --- | --- | --- |"]
+        lines += [f"| {f['number']} | {f['title']} | {RESULT_NAMES[f['result']]} | {_cell(f['detail'])} | {f['standard']} | "
+                  f"{' '.join(f['evidence'])} |" for f in [*ran, *left]]
+        lines.append("")
+    lines.append(f"> {_rules(report)}")
     return "\n".join(lines) + "\n"

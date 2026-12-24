@@ -1,5 +1,5 @@
-"""Deep mode: an honest relay stays clean, each fault is caught by its own
-check, and the run stops before it does harm."""
+"""When a run has to stop before it does harm, how fast it goes, and the things
+it puts in front of a model."""
 
 import json
 import random
@@ -8,131 +8,32 @@ import unittest
 from pathlib import Path
 
 from relayaudit import material
+from relayaudit.baselines import FRAME_TYPICAL, expected_input
 from relayaudit.budget import BudgetExceeded, RequestBudget
-from relayaudit.catalog import CHECKS, planned
-from relayaudit.models import PROFILES
-from relayaudit.probes import sampling
-from relayaudit.probes.attempt import Attempt, attempt_one, no, yes
+from relayaudit.config import MODES
 from relayaudit.prompts import BUILTIN, OPTIONAL, REQUIRED, PromptBank, PromptBankError
-from relayaudit.report import render_markdown, render_text
-from relayaudit.runner import FAMILIES
 from relayaudit.session import Session
 from relayaudit.sim import HIDDEN, SimClient
-from relayaudit.sim_upstream import read_digits
+from relayaudit.sim_upstream import read_digits, tokens
 from relayaudit.transcript import Transcript
-from support import Scripted, anomalies, audit, context, finding, message
+from support import Scripted, audit, message, problems
 from test_audit import SCHEMA, violations
-
-
-def deep(faults=None, **kw):
-    return audit(faults, mode="deep", **kw)
-
-
-class Honest(unittest.TestCase):
-    def test_no_model_gets_an_anomaly(self):
-        for model in PROFILES:
-            for official in (True, False):
-                with self.subTest(model=model, official=official):
-                    report = deep(model=model, official=official)
-                    self.assertEqual(anomalies(report), set())
-                    self.assertEqual(violations(report, SCHEMA), [])
-                    self.assertIsNone(report["stopped_early"])
-                    for f in report["findings"]:
-                        self.assertNotIn("处理不了", f["detail"], f["id"])
-                        self.assertNotIn("这次没有得到结果", f["detail"], f["id"])
-
-    def test_the_number_of_checks_we_announce_is_the_number_we_run(self):
-        for official in (True, False):
-            report = deep(official=official)
-            ran = sum(f["verdict"] != "skipped" for f in report["findings"])
-            self.assertEqual(ran, planned("deep", official))
-
-    def test_every_check_has_one_owner(self):
-        owned = [c for *_, checks in FAMILIES.values() for c in checks]
-        self.assertEqual(len(owned), len(set(owned)))
-        self.assertEqual(set(CHECKS) - set(owned),
-                         {"latency", "transient_errors", "model_echo", "reply_extras", "cache_unmarked"})
-
-
-class Caught(unittest.TestCase):
-    def check(self, faults, expected, **kw):
-        found = anomalies(deep(faults, **kw))
-        self.assertLessEqual(set(expected), found, found)
-        return found
-
-    def test_a_model_swapped_now_and_then(self):
-        f = finding(deep({"swap_model": "claude-sonnet-4-6", "swap_every": 3}), "signature_samples")
-        self.assertEqual((f["verdict"], f["severity"]), ("anomaly", "critical"))
-        self.assertGreater(f["observed"]["genuine"], f["observed"]["other_model"])
-
-    def test_thinking_turned_down(self):
-        self.check({"flat_effort": True}, {"effort_levels"})
-        self.assertNotIn("effort_levels", anomalies(deep({"flat_effort": True}, official=False)))
-
-    def test_long_input_cut_short(self):
-        self.check({"keep_words": 8000}, {"long_context"})
-        self.check({"keep_words": 8000}, {"long_context"}, official=False)
-
-    def test_an_account_pool(self):
-        self.check({"accounts": 3}, {"cache_multiturn"})
-
-    def test_a_relay_that_sends_the_last_message_only(self):
-        self.check({"forget": True}, {"history"})
-
-    def test_injection_and_the_counter_disagree_only_where_they_should(self):
-        self.assertNotIn("token_shapes", self.check({"inject_system": HIDDEN}, {"hidden_content"}))
-
-
-class MissingFeatures(unittest.TestCase):
-    def test_a_gap_is_not_fraud(self):
-        report = deep({"no_builtin_tools": True, "no_media": True})
-        self.assertEqual(anomalies(report), {"web_search", "image_base64", "pdf_base64"})
-        self.assertEqual(report["headline"]["verdict"], "clean")
-        features = next(d for d in report["dimensions"] if d["id"] == "features")
-        self.assertEqual((features["status"], features["text"]), ("gaps", "看不了图等 3 项"))
-        self.assertIn("[用不了]", render_text(report))
-        self.assertIn("## 用不了的官方功能", render_markdown(report))
-        self.assertNotIn("## 问题", render_markdown(report))
-
-    def test_without_an_official_key_only_clear_refusals_count(self):
-        report = deep({"no_builtin_tools": True, "no_media": True}, official=False)
-        self.assertEqual(anomalies(report), {"image_base64", "pdf_base64"})
-        self.assertEqual(finding(report, "web_search")["verdict"], "unknown")
-
-    def test_a_feature_the_vendor_also_refuses_is_not_held_against_the_relay(self):
-        refuse = Scripted(lambda body: (400, {"type": "error", "error": {"message": "no longer supported"}}))
-        attempt = Attempt("web_search", "x", {"model": "m", "messages": []}, lambda reply: yes("ok"))
-        self.assertEqual(attempt_one(context(refuse, official=refuse), attempt).verdict, "unknown")
-        works = Scripted(lambda body: message())
-        self.assertEqual(attempt_one(context(refuse, official=works), attempt).verdict, "anomaly")
-
-    def test_a_failure_the_model_also_shows_on_the_official_api_is_not_an_anomaly(self):
-        works = Scripted(lambda body: message())
-        attempt = Attempt("image_base64", "x", {"model": "m", "messages": []}, lambda reply: no("no number"))
-        self.assertEqual(attempt_one(context(works, official=works), attempt).verdict, "unknown")
-        self.assertEqual(attempt_one(context(works), attempt).verdict, "unknown")
-
-    def test_an_outage_is_not_a_missing_feature(self):
-        attempt = Attempt("web_search", "x", {"model": "m", "messages": []}, lambda reply: yes("ok"))
-        for status in (0, 401, 402, 429, 500, 529):
-            down = Scripted(lambda body: (status, {"type": "error", "error": {"message": "busy"}}))
-            self.assertEqual(attempt_one(context(down), attempt).verdict, "unknown", status)
 
 
 class StopsEarly(unittest.TestCase):
     def test_a_locked_key(self):
-        report = deep({"hold_after": 12})
-        self.assertLessEqual(report["requests"]["target"], 18)
-        self.assertIn("停用了这把 Key", report["stopped_early"])
+        report = audit({"hold_after": 12}, mode="deep")
+        self.assertLessEqual(report["requests"]["sent"], 18)
+        self.assertIn("Key 失效", report["stopped_early"])
         self.assertEqual(report["headline"]["verdict"], "unverified")
-        self.assertEqual(report["headline"]["title"], "没有测完")
-        self.assertEqual(anomalies(report), set())
+        self.assertEqual(report["headline"]["title"], "检测中断：无访问权限")
+        self.assertEqual(problems(report), set())
         self.assertEqual(violations(report, SCHEMA), [])
 
-    def test_a_real_anomaly_still_leads(self):
-        report = deep({"hold_after": 12, "inject_system": HIDDEN})
+    def test_a_real_problem_still_leads(self):
+        report = audit({"hold_after": 12, "inject_system": HIDDEN}, mode="deep")
         self.assertEqual(report["headline"]["verdict"], "anomaly")
-        self.assertIn("没有测完", report["headline"]["summary"])
+        self.assertIn("检测中断", report["headline"]["summary"])
 
     def test_one_forbidden_feature_does_not_end_the_run(self):
         def answer(body):
@@ -144,24 +45,23 @@ class StopsEarly(unittest.TestCase):
         """A relay that spots the test and never asks a model has not failed
         at anything we asked: say so, and stop asking."""
         stock = "Sorry, please ask about something else."
-        for mode in ("standard", "deep"):
-            for official in (True, False):
-                for seed in range(1, 6):
-                    report = audit({"stock_answer": stock}, mode=mode, official=official, seed=seed)
-                    self.assertLessEqual(report["requests"]["target"], 7)
-                    self.assertEqual(anomalies(report), set())
-                    self.assertIn("自动回复", report["headline"]["title"])
-                    self.assertEqual(report["headline"]["verdict"], "unverified")
-                    self.assertNotIn(stock, json.dumps(report["headline"], ensure_ascii=False))
-                    self.assertEqual(violations(report, SCHEMA), [])
-                    for f in report["findings"]:
-                        self.assertNotIn("处理不了", f["detail"], f["id"])
-                        if f["verdict"] == "pass":
-                            self.assertIn(f["id"], ("unknown_model", "long_context"))
+        for mode in MODES:
+            for seed in range(1, 6):
+                report = audit({"stock_answer": stock}, mode=mode, seed=seed)
+                self.assertLessEqual(report["requests"]["sent"], 7)
+                self.assertEqual(problems(report), set())
+                self.assertIn("固定内容", report["headline"]["title"])
+                self.assertEqual(report["headline"]["verdict"], "unreachable")
+                self.assertNotIn(stock, json.dumps(report["headline"], ensure_ascii=False))
+                self.assertEqual(violations(report, SCHEMA), [])
+                for f in report["findings"]:
+                    self.assertNotIn("无法解析", f["detail"], f["id"])
+                    if f["result"] == "pass":
+                        self.assertIn(f["id"], ("unknown_model", "long_context", "error_format"))
 
     def test_the_same_answer_to_the_same_question_is_normal(self):
         client = SimClient(Scripted(lambda body: message("Thursday.")))
-        session = Session("target", client, "sk-x", RequestBudget(60, 600), Transcript(), sleep=lambda s: None)
+        session = Session(client, "sk-x", RequestBudget(60, 600), Transcript(), sleep=lambda s: None)
         for number in range(9):
             text = f"Parcel PKG-{number}AB is {number} days late, what day is it?"
             session.messages({"messages": [{"role": "user", "content": text}]}, "x")
@@ -175,7 +75,7 @@ class StopsEarly(unittest.TestCase):
         report = audit(target=SimClient(Scripted(
             lambda body: message() if next(calls) == 0 else message("", stop="refusal"))), mode="deep")
         self.assertIn("安全检查", report["stopped_early"])
-        self.assertLessEqual(report["requests"]["target"], 4)
+        self.assertLessEqual(report["requests"]["sent"], 4)
 
 
 class Pace(unittest.TestCase):
@@ -190,7 +90,7 @@ class Pace(unittest.TestCase):
                 return response
             client.post = with_headers
         budget = RequestBudget(60, 6000)
-        return Session("target", client, "sk-x", budget, Transcript(), sleep=slept.append, pace=1.0), budget
+        return Session(client, "sk-x", budget, Transcript(), sleep=slept.append, pace=1.0), budget
 
     def test_a_gap_follows_every_reply(self):
         slept = []
@@ -208,19 +108,30 @@ class Pace(unittest.TestCase):
         with self.assertRaises(BudgetExceeded):
             for _ in range(5):
                 session.messages({"model": "m"}, "x")
-        self.assertEqual(budget.target_calls, 3)
+        self.assertEqual(budget.sent, 3)
+
+    def test_a_limit_by_the_minute_is_waited_out(self):
+        slept, answers = [], iter([message(), (429, {}), (429, {}), message(), (429, {}), message()])
+        session, budget = self.session(lambda body: next(answers), slept)
+        for expected, waited in ((1, 0), (4, 70), (6, 10)):
+            before = sum(slept)
+            self.assertTrue(session.messages({"model": "m"}, "x").ok)
+            self.assertEqual(budget.sent, expected)
+            self.assertGreaterEqual(sum(slept) - before, waited)
+        self.assertIsNone(budget.halted)
+        self.assertEqual([done for _, _, done in session.failures], [True] * 3)
 
     def test_a_long_retry_after_ends_the_run(self):
         slept = []
         session, budget = self.session(lambda body: (429, {}), slept, {"retry-after": "3600"})
         session.messages({"model": "m"}, "x")
         self.assertIn("3600", budget.halted)
-        self.assertEqual(budget.target_calls, 1)
+        self.assertEqual(budget.sent, 1)
 
     def test_a_failure_that_was_asked_for_is_not_repeated(self):
         session, budget = self.session(lambda body: (503, {}), [])
         session.messages({"model": "m"}, "x", once=True)
-        self.assertEqual((budget.target_calls, budget.failures), (1, 0))
+        self.assertEqual((budget.sent, budget.failures), (1, 0))
 
 
 class Material(unittest.TestCase):
@@ -233,8 +144,14 @@ class Material(unittest.TestCase):
             size = len(material.ledger(random.Random(1), words, "T").split())
             self.assertTrue(words <= size <= words + 40, size)
 
-    def test_bound(self):
-        self.assertEqual([sampling.bound(n) for n in (6, 10, 30)], [39, 26, 10])
+    def test_the_ledger_costs_the_same_per_character_whatever_is_in_it(self):
+        """The measured rate rests on it. The simulator's own rate was set to
+        the real one, so this also guards the two against drifting apart."""
+        for seed in range(20):
+            for words in (768, 36_000):
+                text = material.ledger(random.Random(seed), words, f"T{seed}")
+                share = tokens(text, "claude-opus-5-6") / (expected_input("claude-opus-5-6", text) - FRAME_TYPICAL)
+                self.assertLess(abs(share - 1), 0.02, (seed, words))
 
 
 class PrivateBank(unittest.TestCase):

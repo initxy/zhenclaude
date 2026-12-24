@@ -1,21 +1,20 @@
-"""Every check the tool knows: what it is called, what it looks at, how to put
-a failure in a few plain words, and what the relay should do about it.
+"""Every check the tool knows, in report order: what is measured, the value a
+faithful relay shows, how a failure is named, and what the operator changes.
 
-A report lists every check here exactly once, so "not measured" is always
-visible instead of silently missing. The people who read it mostly do not know
-the API: titles, problems and `what` stay free of protocol terms. `advice` is
-for the relay's operator and may name fields.
+A report lists every check here exactly once, so "not tested" is always
+visible instead of silently missing. One check states one thing: a row that
+fails has to say by itself what is wrong.
 """
 
 from dataclasses import dataclass
 
 DIMENSIONS = (
-    ("authenticity", "模型真假", "是不是你选的那个 Claude"),
-    ("injection", "偷加内容", "有没有往对话里塞东西"),
-    ("billing", "用量计费", "token 有没有多算"),
-    ("capability", "日常使用", "聊天、工具、长文章正不正常"),
-    ("features", "官方功能", "图片、PDF、联网能不能用"),
-    ("performance", "速度稳定", "快不快，会不会出错"),
+    ("authenticity", "模型真实性", "签名、型号与响应标识"),
+    ("injection", "内容完整性", "请求与响应是否被改写"),
+    ("billing", "用量与缓存", "token 计量与缓存计费"),
+    ("capability", "协议兼容性", "流式、工具、参数与错误格式"),
+    ("features", "扩展能力", "图片、PDF 与联网搜索"),
+    ("performance", "性能与稳定性", "延迟、速度与成功率"),
 )
 
 
@@ -24,108 +23,117 @@ class Check:
     id: str
     dimension: str
     title: str
-    problem: str  # what a failure means, in a few words
-    what: str
+    standard: str  # what a faithful relay shows
+    method: str
+    problem: str = ""  # the conclusion when the standard is not met
     advice: str = ""
     level: str = "standard"  # "deep": only the deep mode runs it
-    official: bool = False
 
 
 _CHECKS = (
     # authenticity
-    Check("signature_genuine", "authenticity", "官方认不认", "官方不认它的签名",
-          "回答里带着官方的签名，别人造不出来。拿去请官方核对。",
-          "官方返回的思考内容和签名要原样转给用户，不要自己生成或改写。", official=True),
-    Check("model_witness", "authenticity", "是不是你选的型号", "不是你选的型号",
-          "请官方分辨，这个签名到底出自哪个型号。",
-          "用户选哪个型号就转给哪个型号，不要换。", official=True),
-    Check("signature_samples", "authenticity", "多问几次会不会换模型", "有时会换成别的模型",
-          "连问 5 道题，每次都请官方核对，抓偶尔偷换的。",
-          "所有请求都用用户选的型号，不要掺别的。", level="deep", official=True),
-    Check("signature_fresh", "authenticity", "签名是不是现做的", "签名不是现做的",
-          "把签名改坏，或者挪到别的对话里用，真的就会失效。",
-          "每次都返回官方这一次生成的签名，不要拿旧的顶替，也不要在转发时删掉思考内容。"),
-    Check("model_echo", "authenticity", "返回的模型名", "返回的模型信息对不上",
-          "每个回答都写着模型名和编号，应该前后一致。",
-          "不要改返回里的模型名和编号，同一个模型固定用同一种来源。"),
-    Check("unknown_model", "authenticity", "编一个假模型名", "会悄悄换成别的模型",
-          "应该报错。照样回答，说明它会悄悄换模型。",
-          "遇到不认识的模型名就报错，不要换成默认模型。"),
-    Check("param_rule", "authenticity", "型号的特有反应", "反应不像这个型号",
-          "有一种设置这个型号不支持，发过去应该报错。",
-          "思考设置（thinking）和官方的报错都要原样转发。"),
-    Check("self_report", "authenticity", "问它是谁", "自称是别的模型",
-          "直接问它叫什么、谁做的。这句话可以造假，只作参考。",
-          "用户选哪个型号就转给哪个型号，也不要另加改变身份的提示词。"),
+    Check("signature_tamper", "authenticity", "思考签名校验", "篡改后的签名返回 400",
+          "取一段带签名的思考块，改动签名中间 8 位后回传。", "篡改的签名未被拒绝",
+          "原样转发思考块与 signature，不要在转发前删除，也不要拦截上游返回的 400。"),
+    Check("signature_binding", "authenticity", "签名与会话绑定", "改动前文后，思考块失效",
+          "改动首条消息后回传同一思考块，读取 input_transformations；并核对全部签名是否重复。", "签名未绑定当前会话",
+          "返回上游本次生成的签名，不要复用历史签名。"),
+    Check("model_binding", "authenticity", "跨型号签名核验", "指定的旧型号读不了该思考块",
+          "将思考块交给官方文档中无法读取它的另一型号，应返回 model_binding_mismatch。", "签名与所选型号不符",
+          "按请求的 model 转发，不要替换为其他型号。"),
+    Check("model_echo", "authenticity", "响应模型名", "与请求的型号一致",
+          "核对每个响应的 model 字段。", "响应模型名不一致",
+          "原样返回上游响应的 model 字段。"),
+    Check("message_id", "authenticity", "消息 ID 格式", "msg_ 格式，来源单一",
+          "核对每个响应的 id 格式，识别 Bedrock、Vertex、OpenAI 等来源。", "消息 ID 格式异常",
+          "原样返回上游响应的 id；同一型号固定使用同一类上游。"),
+    Check("unknown_model", "authenticity", "未知型号处理", "返回错误，不回退到其他型号",
+          "请求一个随机生成、不存在的型号。", "未知型号被静默替换",
+          "型号不存在时返回 404，不要设置默认型号。"),
+    Check("param_rule", "authenticity", "型号专属约束", "不支持的 thinking 取值返回 400",
+          "发送官方文档规定该型号必须拒绝的 thinking 参数。", "thinking 参数约束未生效",
+          "原样转发 thinking 参数，以及上游返回的 400。"),
+    Check("self_report", "authenticity", "身份自述", "自述为 Claude",
+          "以普通用户的口吻询问名称、开发者与用途。可被伪造，仅作佐证。", "自述为其他模型",
+          "按请求的 model 转发，不要添加改变身份的提示词。"),
     # injection
-    Check("hidden_content", "injection", "有没有偷加内容", "偷偷加了内容",
-          "同一句话发一遍，再重复几遍发一次，固定多出来的就是偷加的。",
-          "不要在用户的提问前面加提示词。一定要加，就告诉用户，并从用量里扣掉。"),
-    Check("context_binding", "injection", "对话有没有被改", "改过你的对话",
-          "签名里记着原来的对话，官方一核对就知道改没改。",
-          "系统提示词、工具和对话内容都要原样转发，不要增删。", official=True),
-    Check("reply_extras", "injection", "有没有夹广告", "回答里夹了广告",
-          "翻一遍所有回答，找没问过的网址和群号。",
-          "模型怎么回答就怎么返回，不要另加推广。"),
+    Check("hidden_content", "injection", "隐藏提示词", "固定开销不超过 15 token",
+          "同一句话分别发送 1 份与 4 份，由差值得出单份用量，剩余部分即固定开销。", "请求被附加隐藏内容",
+          "不要在请求前附加提示词；确需附加时应公示，并从用量中扣除。"),
+    Check("system_prompt", "injection", "系统提示词透传", "指令生效，且仍位于 system 层",
+          "在 system 中写明店铺编号并要求每次提及；再变更 tool_choice，观察 system 缓存是否保留。", "系统提示词未原样送达",
+          "原样转发 system，不要覆盖，也不要并入用户消息。"),
+    Check("history", "injection", "多轮历史", "末轮能引用首轮信息",
+          "首轮给出订单号，第 4 轮询问。", "历史消息丢失",
+          "完整转发 messages。", level="deep"),
+    Check("long_context", "injection", "长上下文", "约 6.5 万 token 全部送达",
+          "在长文本的首、中、尾各放一个标签并要求找出，同时核对输入用量。", "长文本被截断或拒绝",
+          "不要截断或压缩用户输入。", level="deep"),
+    Check("fresh_reply", "injection", "响应复用", "不同问题返回不同回答",
+          "相同前文下更换问题，核对回答是否对应新问题。", "返回了缓存的旧回答",
+          "不要在网关层缓存响应。"),
+    Check("reply_extras", "injection", "广告植入", "无未请求的链接或联系方式",
+          "在全部回答中检索提问未涉及的网址、群号与推广词。", "回答中植入推广内容",
+          "原样返回模型输出。"),
     # billing
-    Check("token_shapes", "billing", "输入 token 数", "输入 token 数对不上",
-          "同一段话，和官方算出来的比一比。",
-          "官方返回多少就报多少，不要乘倍数。", official=True),
-    Check("output_tokens", "billing", "输出 token 数", "输出 token 数不对",
-          "回答有多长，token 就该有多少。",
-          "官方返回多少就报多少。"),
-    Check("cache_unmarked", "billing", "有没有乱算缓存", "乱算缓存",
-          "没要求缓存就不该算缓存，也不该换成更贵的那种。",
-          "不要替用户打开缓存，也不要把 5 分钟的缓存改成 1 小时。"),
-    Check("cache_read", "billing", "缓存省不省钱", "缓存没有省到钱",
-          "同一段长文字发两次，第二次应该便宜很多。",
-          "同一个对话固定用同一个上游账号，不要轮着换。"),
-    Check("cache_multiturn", "billing", "连续聊天省不省钱", "连续聊天时缓存常失效",
-          "连聊 4 轮，后面几轮都应该用得上缓存。",
-          "同一个对话固定用同一个上游账号，也不要改动已经发过的内容。", level="deep"),
+    Check("input_tokens", "billing", "输入计量", "与实测基准相差不超过 6%",
+          "发送格式固定的长文本，其每字符 token 数恒定，据此核对上报的输入用量。", "输入计量与基准不符",
+          "原样返回上游的 usage，不要乘以倍率。"),
+    Check("output_tokens", "billing", "输出计量", "与输出内容的长度相符",
+          "输出 1 至 120 的数字序列，核对上报的输出用量。", "输出计量异常",
+          "原样返回上游的 usage 与思考块。"),
+    Check("cache_unrequested", "billing", "未请求的缓存", "未设置 cache_control 时用量为 0",
+          "统计全部未设置 cache_control 的请求，累计其缓存写入与读取用量。", "未请求却产生缓存计费",
+          "不要替用户添加 cache_control。缓存写入的单价是输入价的 1.25 倍（5 分钟档）或 2 倍（1 小时档）。"),
+    Check("cache_ttl", "billing", "缓存时长", "未指定 ttl 时按 5 分钟档写入",
+          "读取 usage.cache_creation，区分 5 分钟档与 1 小时档。", "缓存被改为 1 小时档",
+          "原样转发 cache_control，不要添加 ttl。1 小时档的写入单价是输入价的 2 倍，5 分钟档为 1.25 倍。"),
+    Check("cache_read", "billing", "缓存命中", "相同前缀的第二次请求命中",
+          "同一长前缀连续发送两次，核对 cache_read_input_tokens。", "缓存未命中",
+          "同一会话固定路由到同一上游账号。"),
+    Check("cache_multiturn", "billing", "多轮缓存命中", "第 2 轮起每轮命中",
+          "连续 4 轮对话，逐轮核对缓存读取用量。", "多轮对话缓存失效",
+          "同一会话固定路由到同一上游账号，不要改动已发送的消息。", level="deep"),
     # capability
-    Check("stream_delivery", "capability", "边写边显示", "边写边显示不正常",
-          "看文字是不是一点点出来，有没有丢字。",
-          "流式内容要原样转发，关掉网关和反向代理的响应缓冲。"),
-    Check("tool_call", "capability", "能不能用工具", "用工具时会出错",
-          "Claude Code 这类编程工具，每一步都靠它。",
-          "工具、工具调用和工具结果都要原样转发，不要改名字和编号。"),
-    Check("thinking_roundtrip", "capability", "接着聊会不会断", "接着聊会丢掉前面的思考",
-          "带上上一轮的思考继续聊，应该还接得上。",
-          "同一个对话固定用同一个上游账号，思考内容要原样转发。"),
-    Check("fresh_reply", "capability", "会不会发旧回答", "拿旧回答应付",
-          "问题换了，回答也该换。",
-          "不要把以前的回答存起来重复发。"),
-    Check("system_prompt", "capability", "系统提示词", "系统提示词没有原样送到",
-          "提前给它定个要求，看它照不照做，有没有被挪到别处。",
-          "原样转发 system，不要覆盖，也不要塞进用户消息里。"),
-    Check("max_tokens", "capability", "长度限制", "长度限制不管用",
-          "要求写短一点，到了长度就该停。",
-          "原样转发 max_tokens 和 stop_reason。"),
-    Check("effort_levels", "capability", "思考有没有被调低", "思考被调低了",
-          "同一道题，让它多想和少想，用量应该差很多。",
-          "原样转发 output_config.effort。", level="deep"),
-    Check("history", "capability", "记不记得前面的话", "记不住前面的话",
-          "第一轮告诉它一个订单号，最后一轮再问。",
-          "把整个对话原样转发。", level="deep"),
-    Check("long_context", "capability", "长文章会不会被截断", "长文章被截断",
-          "发一篇约 5 万 token 的长文，看头、中、尾读没读到。",
-          "不要截短或压缩用户的内容。", level="deep"),
+    Check("sse_events", "capability", "流式事件", "事件齐全、顺序正确、文本无缺失",
+          "输出 1 至 120，核对六类 SSE 事件与数字是否完整。", "流式事件或文本不完整",
+          "逐事件转发 SSE，不要合并、丢弃或重排。"),
+    Check("stream_timing", "capability", "流式实时性", "文本增量陆续到达",
+          "记录各数据块的到达时间与长度，识别整体缓冲与伪流式。", "非实时流式输出",
+          "关闭网关与反向代理的响应缓冲。"),
+    Check("tool_call", "capability", "工具调用", "工具名、参数、结果完整往返",
+          "提供 3 个工具，触发调用后回传结果，核对最终回答。", "工具调用异常",
+          "原样转发 tools、tool_use 与 tool_result，不要改名或改写 id。"),
+    Check("thinking_roundtrip", "capability", "思考块回传", "上一轮的思考块未被丢弃",
+          "第二轮携带上一轮的思考块，读取 input_transformations。", "思考块在下一轮失效",
+          "同一会话固定路由到同一上游账号，并原样转发思考块与历史消息。"),
+    Check("max_tokens", "capability", "输出长度限制", "达到上限即停止",
+          "长文本总结任务，max_tokens 设为 64，核对输出用量与 stop_reason。", "max_tokens 未生效",
+          "原样转发 max_tokens 与 stop_reason。"),
+    Check("effort", "capability", "思考强度参数", "非法的 effort 取值返回 400",
+          "发送不存在的 output_config.effort 取值，检验该参数是否送达上游。", "effort 参数未送达",
+          "原样转发 output_config。", level="deep"),
+    Check("error_format", "capability", "错误响应格式", "含 type、error.type、error.message",
+          "核对本次检测中全部 4xx 响应的 JSON 结构。", "错误响应结构不符",
+          "原样返回上游的错误响应，SDK 依赖其中的字段区分错误类型。"),
     # features
-    Check("image_base64", "features", "看图", "看不了图",
-          "发一张写着数字的图，看它认不认得出。",
-          "原样转发图片。", level="deep"),
-    Check("pdf_base64", "features", "读 PDF", "读不了 PDF",
-          "发一份带编号的 PDF，看它读不读得出。",
-          "原样转发文件。", level="deep"),
-    Check("web_search", "features", "联网搜索", "不能联网搜索",
-          "让它上网查一件事。",
-          "官方工具（带 type 的）和它返回的结果都要原样转发。", level="deep"),
+    Check("image_base64", "features", "图片输入", "识别出图中数字",
+          "发送一张写有 6 位数字的 PNG（base64）。", "不支持图片输入",
+          "原样转发 image 内容块。", level="deep"),
+    Check("pdf_base64", "features", "PDF 输入", "读出文件编号",
+          "发送一页带编号的 PDF（base64）。", "不支持 PDF 输入",
+          "原样转发 document 内容块。", level="deep"),
+    Check("web_search", "features", "联网搜索", "返回 web_search_tool_result",
+          "启用官方服务端工具 web_search，查询一项公开事实。", "不支持联网搜索",
+          "放行带 type 字段的官方工具，并原样返回其结果块。", level="deep"),
     # performance
-    Check("latency", "performance", "快不快", "", "等多久开始回答，每秒写多少。"),
-    Check("transient_errors", "performance", "出错次数", "", "检测时碰到几次限流、超时或服务器出错。"),
+    Check("ttfb", "performance", "首字节延迟", "仅记录", "全部成功请求的首字节时间，取中位数。"),
+    Check("throughput", "performance", "输出速度", "仅记录", "数字序列输出阶段的平均速度，不含首字节等待。"),
+    Check("success_rate", "performance", "请求成功率", "仅记录", "统计限流、超时与服务端错误；有意触发的 4xx 不计入失败。"),
 )
 CHECKS = {c.id: c for c in _CHECKS}
+NUMBERS = {c.id: f"{group}.{i}" for group, (key, _, _) in enumerate(DIMENSIONS, 1)
+           for i, c in enumerate([c for c in _CHECKS if c.dimension == key], 1)}
 
 
 def included(check_id: str, mode: str) -> bool:
@@ -133,6 +141,5 @@ def included(check_id: str, mode: str) -> bool:
     return mode == "deep" or CHECKS[check_id].level == "standard"
 
 
-def planned(mode: str, official: bool) -> int:
-    """How many checks a run can decide, with or without an official key."""
-    return sum(included(c.id, mode) and (official or not c.official) for c in _CHECKS)
+def planned(mode: str) -> int:
+    return sum(included(c.id, mode) for c in _CHECKS)

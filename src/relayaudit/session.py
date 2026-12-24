@@ -1,4 +1,4 @@
-"""One side of the audit: the endpoint under test, or the official API.
+"""The connection to the endpoint under test.
 
 A session sends a request, retries once on a transient failure, records the
 exchange and hands back a Reply that never raises on malformed content.
@@ -10,7 +10,8 @@ import time
 from dataclasses import dataclass, field
 
 from .budget import RequestBudget
-from .http import BlockedAddress, HTTPClient, Response
+from .failures import KINDS, Failure, from_exception, from_response
+from .http import HTTPClient, Response
 from .sse import assemble, decode, parse_events
 from .transcript import Transcript
 
@@ -21,8 +22,7 @@ USER_AGENT = "Anthropic/Python 2.5.0"
 TRANSIENT = (408, 429, 500, 502, 503, 504, 529)
 LIMITED = (429, 529)
 LOCKED = (401, 402, 403)
-MAX_WAIT, MAX_PACE = 30.0, 8.0
-COUNT_FIELDS = ("model", "messages", "system", "tools", "tool_choice", "thinking")
+MAX_WAIT, MAX_PACE = 60.0, 12.0
 SAME_ANSWER = 3
 CODE = re.compile(r"\b[A-Z]{2,}-\w+")
 
@@ -36,32 +36,22 @@ def _question(body: dict) -> str:
 @dataclass
 class Reply:
     exchange: str
-    status: int
+    status: int  # what it amounts to; see Failure.status
     headers: dict[str, str]
     message: dict | None
     events: list[dict] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
     raw: str = ""
     response: Response | None = None
-    retry: bool = True
+    failure: Failure | None = None
 
     @property
     def ok(self) -> bool:
-        return self.status == 200 and self.message is not None \
-            and self.message.get("type") != "error"
-
-    @property
-    def error(self) -> dict:
-        error = (self.message or {}).get("error")
-        return error if isinstance(error, dict) else {}
+        return self.failure is None
 
     def why(self) -> str:
         """Short reason for a refused request, for a finding's detail."""
-        if self.status == 0:
-            return "连接失败"
-        text = str(self.error.get("message") or "").strip()
-        head = f"HTTP {self.status}" if self.status != 200 else "返回的内容读不懂"
-        return f"{head}：{text[:160]}" if text else head
+        return self.failure.why() if self.failure else ""
 
     @property
     def usage(self) -> dict:
@@ -102,14 +92,13 @@ class Reply:
     def no_answer(self) -> str | None:
         """Why this reply cannot be judged by its text, or None if it can."""
         if not self.ok:
-            return f"请求没有成功（{self.why()}）"
+            return f"请求未成功（{self.why()}）"
         if self.stop_reason == "refusal":
             details = (self.message or {}).get("stop_details")
             category = details.get("category") if isinstance(details, dict) else None
-            return "模型拒绝回答这道题" + (f"（类别 {str(category)[:40]}）" if category else "")
+            return "模型拒绝回答" + (f"（{str(category)[:40]}）" if category else "")
         if not self.text:
-            return "长度上限都被思考用掉了，没有写出回答" if self.stop_reason == "max_tokens" \
-                else "没有写出回答"
+            return "输出额度被思考用尽，没有正文" if self.stop_reason == "max_tokens" else "响应中没有正文"
         return None
 
     @property
@@ -123,23 +112,24 @@ class Session:
     """Sends one request at a time and leaves a gap after every reply. When the
     endpoint is busy the gap grows, and the budget ends the run if it stays so."""
 
-    def __init__(self, side: str, client: HTTPClient, key: str, budget: RequestBudget,
-                 transcript: Transcript, *, auth: str = "x-api-key", sleep=time.sleep,
-                 on_request=None, pace: float = 0.0):
-        self.side = side
+    def __init__(self, client: HTTPClient, key: str, budget: RequestBudget, transcript: Transcript, *, auth: str = "x-api-key", sleep=time.sleep,
+                 on_request=None, on_wait=None, pace: float = 0.0):
         self._client = client
         self._key = key
         self._auth = auth
         self._budget = budget
         self._transcript = transcript
         self._sleep = sleep
-        self._on_request = on_request
+        self._on_request, self._on_wait = on_request, on_wait
         self._pace = pace
         self._worked = False
         self._answers: dict[str, dict[str, list[str]]] = {}
         self._codes: set[str] = set()
-        # Exchanges that got one stock sentence whatever was asked.
+        # Exchanges that got one stock sentence whatever was asked, and the sentence.
+        self.stock_answer = ""
         self.canned: set[str] = set()
+        # (exchange, failure, whether the second try went through)
+        self.failures: list[tuple[str, Failure, bool]] = []
 
     def _pause(self, seconds: float) -> None:
         """Sleep in short steps, so cancelling does not have to wait."""
@@ -163,28 +153,24 @@ class Session:
             headers["anthropic-beta"] = beta
         return headers
 
-    def _send(self, path: str, body: dict, purpose: str, beta: str | None = None) -> Reply:
+    def _send(self, path: str, body: dict, purpose: str, beta: str | None = None, fine: tuple = ()) -> Reply:
         budget = self._budget
-        if (budget.target_calls if self.side == "target" else budget.official_calls):
+        if budget.sent:
             self._pause(self._pace)
-        if self.side == "target":
-            budget.target_request()
-        else:
-            budget.official_request()
+        budget.request()
         if self._on_request:
-            self._on_request(self.side, purpose)
+            self._on_request(purpose)
         headers = self._headers(beta)
-        log = dict(side=self.side, purpose=purpose, path=self._client.path(path),
-                   headers=headers, body=body)
+        log = dict(purpose=purpose, path=self._client.path(path), headers=headers, body=body)
         try:
             response = self._client.post(path, headers, json.dumps(body, ensure_ascii=False).encode(),
                                          max_seconds=budget.remaining_s())
         except OSError as exc:
-            exchange = self._transcript.add(**log, error=f"{type(exc).__name__}: {exc}"[:300])
-            return Reply(exchange, 0, {}, None, problems=[str(exc)[:300]],
-                         retry=not isinstance(exc, BlockedAddress))
+            failure = from_exception(exc)
+            exchange = self._transcript.add(**log, error=f"{type(exc).__name__}: {exc}"[:300], failure=failure)
+            self.failures.append((exchange, failure, False))
+            return Reply(exchange, 0, {}, None, failure=failure)
         text = decode(response.body, response.headers.get("content-encoding")).decode("utf-8", "replace")
-        exchange = self._transcript.add(**log, response=response, text=text)
         events, problems = [], []
         if "event-stream" in response.headers.get("content-type", "") or text.startswith(("event:", "data:")):
             events, problems = parse_events(text)
@@ -197,40 +183,54 @@ class Session:
                 message = None
             if not isinstance(message, dict):
                 message = None
-        return Reply(exchange, response.status, response.headers, message, events, problems,
-                     text, response)
+        failure = from_response(response.status, response.headers, message, text)
+        if failure and failure.status in fine:  # asked for, so there is nothing to explain
+            exchange = self._transcript.add(**log, response=response, text=text)
+        else:
+            exchange = self._transcript.add(**log, response=response, text=text, failure=failure)
+            if failure:
+                self.failures.append((exchange, failure, False))
+        return Reply(exchange, failure.status if failure else response.status, response.headers, message, events,
+                     problems, text, response, failure)
 
-    def _call(self, path: str, body: dict, purpose: str, beta=None, once=False) -> Reply:
-        reply = self._send(path, body, purpose, beta)
+    def _call(self, path: str, body: dict, purpose: str, beta=None, once=False, fine=()) -> Reply:
+        reply = self._send(path, body, purpose, beta, fine)
         self._watch(reply, body)
-        if not self._busy(reply) or (once and reply.status not in LIMITED):
-            return reply
-        wait = self._back_off(reply)
-        if once or self._budget.halted or wait >= self._budget.remaining_s():
-            return reply
-        self._pause(wait)
-        again = self._send(path, body, purpose + "（重试）", beta)
-        self._watch(again, body)
-        if self._busy(again):
-            self._back_off(again)
-        return again
+        tried = []
+        while self._busy(reply) and (reply.status in LIMITED or not once):
+            wait = self._back_off(reply, len(tried))
+            tried.append(reply.exchange)
+            # Limits are mostly counted by the minute, so a relay that answered
+            # before gets one more try, after a full minute.
+            tries = 2 if reply.status in LIMITED and self._worked else 1
+            if once or len(tried) > tries or self._budget.halted or wait >= self._budget.remaining_s():
+                break
+            if self._on_wait:
+                self._on_wait(f"{reply.failure.name}，{wait:.0f} 秒后重试")
+            self._pause(wait)
+            reply = self._send(path, body, purpose + "（重试）", beta, fine)
+            self._watch(reply, body)
+        if reply.ok and tried:
+            self.failures = [(i, f, done or i in tried) for i, f, done in self.failures]
+        return reply
 
     @staticmethod
     def _busy(reply: Reply) -> bool:
-        return reply.retry and (reply.status == 0 or reply.status in TRANSIENT)
+        if reply.failure is None or reply.failure.kind in ("blocked", "tls"):
+            return False
+        return reply.status == 0 or reply.status in TRANSIENT
 
-    def _back_off(self, reply: Reply) -> float:
+    def _back_off(self, reply: Reply, tried: int) -> float:
         """Seconds to wait before trying again. Slows everything that follows."""
         try:
             wait = max(1.0, float(reply.headers.get("retry-after", "")))
         except ValueError:
-            wait = 10.0 if reply.status in LIMITED else 3.0
-        if self.side == "target":
-            self._budget.note_failure()
-            if reply.status in LIMITED:
-                self._pace = min(MAX_PACE, max(1.0, self._pace) * 2)
-            if wait > MAX_WAIT:
-                self._budget.halt(f"中转要求等 {wait:.0f} 秒再发，就停下了")
+            wait = (60.0 if tried else 10.0) if reply.status in LIMITED else 3.0
+        self._budget.note_failure(reply.failure.kind)
+        if reply.status in LIMITED:
+            self._pace = min(MAX_PACE, max(1.0, self._pace) * 2)
+        if wait > MAX_WAIT:
+            self._budget.halt(f"中转要求等待 {wait:.0f} 秒", reply.failure.kind)
         return min(wait, MAX_WAIT)
 
     def _watch(self, reply: Reply, body: dict) -> None:
@@ -238,17 +238,16 @@ class Session:
         fails after that says nothing about the feature being tried."""
         if reply.ok:
             self._worked = True
-            if self.side == "target":
-                self._budget.note_success()
-                self._note_answer(reply, body)
+            self._budget.note_success()
+            self._note_answer(reply, body)
             if reply.stop_reason == "refusal":
                 self._budget.note_refusal()
-        elif self.side == "target" and reply.status in LOCKED and self._worked:
+        elif reply.status in LOCKED and self._worked:
             simple = {"model": body.get("model"), "max_tokens": 16,
                       "messages": [{"role": "user", "content": "Which day comes after Monday?"}]}
-            again = self._send("/v1/messages", simple, "确认 Key 还能不能用")
+            again = self._send("/v1/messages", simple, "Key 状态复查")
             if again.status in LOCKED:
-                self._budget.halt(f"中转在检测中途停用了这把 Key（{again.why()}）")
+                self._budget.halt(f"检测途中 Key 失效（{again.why()}）", again.failure.kind)
 
     def _note_answer(self, reply: Reply, body: dict) -> None:
         """Some relays spot a test and answer every question with one sentence,
@@ -264,17 +263,13 @@ class Session:
         questions.setdefault(re.sub(r"\d+", "#", CODE.sub("#", asked)), []).append(reply.exchange)
         if len(questions) >= SAME_ANSWER:
             self.canned = {exchange for ids in questions.values() for exchange in ids}
-            self._budget.halt(f"问了 {len(questions)} 个不同的问题，回的都是同一句话，就停下了")
+            self._budget.halt(f"{len(questions)} 个不同问题得到同一句回答", "stock")
+            for exchange in self._transcript.exchanges:
+                if exchange["id"] in self.canned:
+                    exchange["failure"] = {"kind": "stock", "name": KINDS["stock"].name}
+            self.stock_answer = said[:200]
 
-    def messages(self, body: dict, purpose: str, *, beta=None, once=False) -> Reply:
-        """once: a failure is an expected answer here, so do not try again."""
-        return self._call("/v1/messages", body, purpose, beta, once)
-
-    def count_tokens(self, body: dict, purpose: str) -> tuple[int | None, str]:
-        """(input tokens, exchange id). Only fields the endpoint takes are
-        sent; max_tokens and stream belong to /v1/messages."""
-        payload = {k: body[k] for k in COUNT_FIELDS if k in body}
-        reply = self._call("/v1/messages/count_tokens", payload, purpose)
-        value = (reply.message or {}).get("input_tokens")
-        ok = reply.status == 200 and isinstance(value, int) and not isinstance(value, bool)
-        return (value if ok else None), reply.exchange
+    def messages(self, body: dict, purpose: str, *, beta=None, once=False, fine: tuple = ()) -> Reply:
+        """once: a failure is an expected answer here, so do not try again.
+        fine: the statuses that are the right answer to this request."""
+        return self._call("/v1/messages", body, purpose, beta, once, fine)

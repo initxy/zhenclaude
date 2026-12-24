@@ -1,9 +1,9 @@
-"""Billing: token totals against the official counter, and cache accounting.
+"""Billing: reported totals against measured rates, and cache accounting.
 
-Three requests carry seven checks. The first is long, has a system prompt and
-a tool and asks for no cache; the second writes a cache and the third reads
-it. Cache rules need no official key: a prompt without cache_control never
-caches, and a write is billed at the 5-minute rate unless 1 hour was asked for.
+Three requests carry most of it. The first is one long text without a cache
+mark; the second writes a cache and the third reads it. A prompt without
+cache_control never caches, and a write is billed at the 5-minute rate unless
+1 hour was asked for.
 
 The third request also shows where the system prompt ended up. A stored
 prompt has levels: tools, system, messages. A new `tool_choice`, or a picture
@@ -15,15 +15,16 @@ import base64
 import json
 from collections.abc import Iterator
 
+from ..baselines import TOOL_TOKENS, expected_input
 from ..material import digits_png, ledger
 from ..session import Reply
 from ..verdict import Finding, anomaly, passed, skipped, unknown
-from . import Context, tolerance
+from . import Context
 
-NEEDS_KEY = "需要官方 Key 才能比较"
-NO_RULE = "官方没有公布这个型号多长才会缓存"
-NO_USAGE = "返回里没有写用量，没法算"
+NO_RULE = "官方文档未公布该型号的最短缓存长度"
+NO_USAGE = "响应未返回 usage"
 SHORT = 64
+MARGIN, WIDE = 0.06, 0.12
 NO_TOOLS = {"tool_choice": {"type": "none"}}
 
 
@@ -31,9 +32,10 @@ def run(ctx: Context) -> Iterator[Finding]:
     minimum = ctx.profile.cache_min
     words = int((minimum or 1024) * 1.5)
 
-    plain = _long_text(ctx, words)
-    replies = {"普通": (plain, ctx.target.messages(plain, "一段长文字，回答限制得很短"))}
-    yield _max_tokens(replies["普通"][1])
+    text = f"{ledger(ctx.rng, words, ctx.token())}\n\n{ctx.bank.ask('summary', ctx.rng)}"
+    plain = ctx.target.messages(ctx.body(text, max_tokens=SHORT, effort=None), f"用量计量 · 长文本，max_tokens={SHORT}")
+    counted(ctx, plain, text)
+    yield _max_tokens(plain)
 
     shop, prefix = ctx.token("SHOP-", 6), ledger(ctx.rng, words, ctx.token())
     system = [{"type": "text", "cache_control": {"type": "ephemeral"}, "text":
@@ -42,41 +44,41 @@ def run(ctx: Context) -> Iterator[Finding]:
     tools = [{"name": "opening_hours", "description": "Get the opening hours of the shop on a given date.",
               "input_schema": {"type": "object", "properties": {"date": {"type": "string"}}, "required": ["date"]}}]
 
-    def ask(purpose: str, picture: bool = False, **settings) -> tuple[str, dict, Reply]:
+    def ask(purpose: str, picture: bool = False, **settings) -> tuple[str, str, Reply]:
+        """(the number asked about, the question, the reply)"""
         code = ctx.token("PKG-", 8)
-        content = ctx.bank.ask("parcel", ctx.rng, code=code)
+        content = question = ctx.bank.ask("parcel", ctx.rng, code=code)
         if picture:
             data = base64.b64encode(digits_png(str(ctx.rng.randrange(1000, 10000)))).decode()
             content = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}},
-                       {"type": "text", "text": content}]
+                       {"type": "text", "text": question}]
         body = ctx.body(content, max_tokens=2048, system=system, tools=tools, **settings)
-        return code, body, ctx.target.messages(body, purpose)
+        return code, question, ctx.target.messages(body, f"缓存 · {purpose}")
 
-    old, body, first = ask("长文字发第一次")
-    replies["写缓存"] = (body, first)
-    new, changed, second = ask("长文字发第二次，换个设置", **NO_TOOLS)
+    old, question, first = ask("首次写入")
+    if shop in first.text:  # the system prompt did arrive
+        counted(ctx, first, system[0]["text"], question, extra=TOOL_TOKENS, margin=WIDE)
+    new, _, second = ask("第 2 次读取，变更 tool_choice", **NO_TOOLS)
     varied = second.status != 400
     if not varied:  # it does not know the setting
-        new, changed, second = ask("长文字发第二次")
-    replies["读缓存"] = (changed, second)
+        new, _, second = ask("第 2 次读取")
 
     same, others = [first, second], []
     kept = _kept(first, second)
     if minimum and second.ok and second.total_input and not kept:
-        third = ask("长文字发第三次")[2]
+        third = ask("第 3 次读取")[2]
         same.append(third)
         if varied and _kept(first, third):
             for more in (dict(picture=True), dict(picture=True, **NO_TOOLS)):
-                others.append(ask(f"长文字发第{'四五'[len(others)]}次，再换个设置", **more)[2])
+                others.append(ask(f"第 {len(others) + 4} 次读取，加入图片", **more)[2])
                 if not others[-1].ok or _kept(first, others[-1]):
                     break
     # Two more misses, with a hit in between: not a matter of which account answered.
     moved = len(others) == 2 and others[-1].ok and not _kept(first, others[-1])
 
-    yield _system_prompt(ctx, shop, [body, changed], [first, second], True if kept and varied else False if moved else None,
+    yield _system_prompt(shop, [first, second], True if kept and varied else False if moved else None,
                          [r.exchange for r in same[2:] + others])
     yield _fresh(second, old, new)
-    yield _totals(ctx, replies)
     yield skipped("cache_read", NO_RULE) if minimum is None else _read(same, others, moved)
 
 
@@ -87,69 +89,34 @@ def _kept(first: Reply, later: Reply) -> bool:
     return read > 0 and 2 * read >= first.tokens("cache_creation_input_tokens")
 
 
-def _long_text(ctx: Context, words: int) -> dict:
-    """Many scripts, because another model counts exactly those differently."""
-    tool = {"name": ctx.token("parcel_", 5).lower(), "description": "Look up where a parcel is right now.",
-            "input_schema": {"type": "object", "properties": {"number": {"type": "string"}}, "required": ["number"]}}
-    text = (f"下面几段要放进产品手册，编号 {ctx.token()}。帮我逐条看看有没有错别字，再说说每一条可以怎么改得更清楚：\n"
-            "1. 收到包裹后请先检查外箱，如有破损请当场拍照，并在三天之内联系客服处理。\n"
-            "2. Bitte bewahren Sie die Rechnung auf. Größe und Farbe können leicht abweichen.\n"
-            "3. 雨の日は商品が濡れないように、玄関の中でお受け取りください。\n"
-            "4. Пожалуйста, храните коробку до конца гарантийного срока.\n"
-            "5. 내일 오후에 택배가 도착할 예정입니다. 수령하실 때 서명을 부탁드립니다.\n"
-            "6. سيصل الطرد غدا بعد الظهر، يرجى التوقيع عند الاستلام.\n"
-            "7. पार्सल कल दोपहर पहुँचेगा, कृपया प्राप्त करते समय हस्ताक्षर करें।\n"
-            f"8. total = sum(row['qty'] * {ctx.rng.randrange(10, 99)} for row in rows if row['paid'])\n"
-            f"9. 客服电话 {ctx.rng.randrange(10**10, 10**11)}，周一至周五 9:00—18:00。")
-    return ctx.body(text, max_tokens=SHORT, effort=None, tools=[tool],
-                    system=f"You help at the front desk of a small shop.\n\n{ledger(ctx.rng, words, ctx.token())}")
-
-
 def _max_tokens(reply: Reply) -> Finding:
     check, count, words = "max_tokens", reply.tokens("output_tokens"), len(reply.text.split())
-    kw = dict(basis="documented", evidence=[reply.exchange], expected={"output_tokens": f"<= {SHORT}"},
+    kw = dict(basis="documented", evidence=[reply.exchange], expected={"output_tokens": f"<= {SHORT}", "stop_reason": "max_tokens"},
               observed={"output_tokens": count, "stop_reason": reply.stop_reason})
     if not reply.ok:
-        return unknown(check, f"请求没有成功（{reply.why()}）", **kw)
-    if max(count, words) > SHORT:
-        return anomaly(check, "minor", f"限制写 {SHORT} 个 token，它写了 {max(count, words)} 个", **kw)
+        return unknown(check, f"请求未成功（{reply.why()}）", **kw)
+    if count > SHORT or words > SHORT * 1.25:  # a few more words may be the relay's own
+        return anomaly(check, "minor", f"上限 {SHORT}，输出用量 {max(count, words)}", **kw)
     if reply.stop_reason == "max_tokens":
-        return passed(check, "写到限制的长度就停了", **kw)
-    return unknown(check, "没写到限制的长度就结束了，看不出来", **kw)
+        return passed(check, f"输出 {count} token 后停止，stop_reason 为 max_tokens", **kw)
+    return unknown(check, f"未达到上限即结束（{count} token）", **kw)
 
 
-def _system_prompt(ctx: Context, shop: str, bodies: list[dict], replies: list[Reply], in_place: bool | None,
-                   more: list[str]) -> Finding:
+def _system_prompt(shop: str, replies: list[Reply], in_place: bool | None, more: list[str]) -> Finding:
     """Is it followed, and did it stay where it was put?"""
     check, evidence = "system_prompt", [r.exchange for r in replies]
     if any(shop in r.text for r in replies):
         if in_place is not False:
-            tail = "，也还在原来的位置" if in_place else "。有没有被挪过位置，看不出来"
-            return passed(check, "照着做了" + tail, evidence=evidence)
-        return _moved(ctx, bodies, evidence + more)
+            return passed(check, "指令生效" + ("，变更 tool_choice 后 system 缓存仍命中" if in_place else "；所在层级无法判定"),
+                          evidence=evidence)
+        return anomaly(check, "minor", "指令生效，但变更 tool_choice 后 system 缓存失效，疑似被并入用户消息", basis="documented",
+                       observed={"kept_after_a_change": False}, expected={"kept_after_a_change": True},
+                       evidence=evidence + more)
     blocked = [r.no_answer() for r in replies if r.no_answer()]
     if blocked:
         return unknown(check, blocked[0], evidence=evidence)
-    kw = dict(observed={"replies": [r.text[:200] for r in replies]}, expected={"contains": shop}, evidence=evidence)
-    if ctx.official:
-        control = ctx.official.messages(bodies[0], "官方对照：系统提示词")
-        evidence.append(control.exchange)
-        if shop not in control.text:
-            return unknown(check, "没有照着做，但官方这次也没有", **kw)
-        return anomaly(check, "major", "两次都没有照着做，同样的话发给官方就会照做", basis="official_live", **kw)
-    return anomaly(check, "minor", "两次都没有照着做，可能在半路被去掉了", basis="heuristic", **kw)
-
-
-def _moved(ctx: Context, bodies: list[dict], evidence: list[str]) -> Finding:
-    check, what = "system_prompt", "照着做了，但像是被挪进了你说的话里：换个设置再发，它的缓存就没了"
-    kw = dict(observed={"kept_after_a_change": False}, expected={"kept_after_a_change": True}, evidence=evidence)
-    if not ctx.official:
-        return anomaly(check, "minor", f"{what}，按官方的规则应该还在", basis="documented", **kw)
-    first, second = (ctx.official.messages(b, f"官方对照：长文字发第{n}次") for b, n in zip(bodies, "一二"))
-    evidence += [first.exchange, second.exchange]
-    if not (first.ok and _kept(first, second)):
-        return passed(check, "照着做了。有没有被挪过位置，看不出来", evidence=evidence)
-    return anomaly(check, "major", f"{what}，发给官方就还在", basis="official_live", **kw)
+    return anomaly(check, "minor", "2 次回答均未执行 system 中的指令", basis="heuristic", evidence=evidence,
+                   observed={"replies": [r.text[:200] for r in replies]}, expected={"contains": shop})
 
 
 def _fresh(reply: Reply, old: str, new: str) -> Finding:
@@ -159,38 +126,10 @@ def _fresh(reply: Reply, old: str, new: str) -> Finding:
         return unknown("fresh_reply", blocked, evidence=evidence)
     kw = dict(observed={"reply": reply.text[:200]}, expected={"contains": new}, evidence=evidence)
     if new in reply.text:
-        return passed("fresh_reply", "换了问题，回答也换了", **kw)
+        return passed("fresh_reply", "回答对应新问题", **kw)
     if old in reply.text:
-        return anomaly("fresh_reply", "major", "问的是新问题，给的却是上一次的回答", **kw)
-    return unknown("fresh_reply", "回答里没提到包裹号，看不出是新是旧", **kw)
-
-
-def _totals(ctx: Context, replies: dict[str, tuple[dict, Reply]]) -> Finding:
-    """What the relay reports against what the vendor counts. A constant
-    surplus is an injected prefix, already judged by hidden_content."""
-    check = "token_shapes"
-    if not ctx.official:
-        return skipped(check, NEEDS_KEY)
-    evidence, observed, wanted, wrong = [], {}, {}, []
-    surplus = ctx.shared.get("surplus") or 0
-    for label, (body, reply) in replies.items():
-        if not reply.ok or not reply.total_input:
-            continue
-        expected, exchange = ctx.official.count_tokens(body, f"官方计数：{label}")
-        evidence += [reply.exchange, exchange]
-        if expected is None:
-            continue
-        observed[label], wanted[label] = reply.total_input, expected
-        if abs(reply.total_input - surplus - expected) > tolerance(expected):
-            wrong.append((abs(reply.total_input - expected), reply.total_input, expected))
-    kw = dict(basis="official_live", observed=observed, expected=wanted, evidence=evidence)
-    if wrong:
-        _, seen, expected = max(wrong)
-        return anomaly(check, "major", f"同一段话，它算 {seen} 个，官方算 {expected} 个", **kw)
-    if not observed:
-        return unknown(check, "没有拿到可以比较的数字", **kw)
-    tail = f"（除了每次偷加的 {surplus} 个）" if surplus else ""
-    return passed(check, f"对了 {len(observed)} 次，都和官方一致{tail}", **kw)
+        return anomaly("fresh_reply", "major", "新问题得到了上一个问题的回答", **kw)
+    return unknown("fresh_reply", "回答未包含可供比对的编号", **kw)
 
 
 def cache_usage(reply: Reply) -> dict:
@@ -198,7 +137,7 @@ def cache_usage(reply: Reply) -> dict:
     hour = detail.get("ephemeral_1h_input_tokens") if isinstance(detail, dict) else None
     return {"input": reply.tokens("input_tokens"), "write": reply.tokens("cache_creation_input_tokens"),
             "read": reply.tokens("cache_read_input_tokens"),
-            "write_1h": hour if isinstance(hour, int) else 0}
+            "write_1h": hour if isinstance(hour, int) else None}
 
 
 def _read(replies: list[Reply], others: list[Reply], moved: bool) -> Finding:
@@ -207,46 +146,95 @@ def _read(replies: list[Reply], others: list[Reply], moved: bool) -> Finding:
     check, evidence = "cache_read", [r.exchange for r in replies + others]
     failed = next((r for r in replies if not r.ok), None)
     if failed:
-        return unknown(check, f"请求没有成功（{failed.why()}）", evidence=evidence)
+        return unknown(check, f"请求未成功（{failed.why()}）", evidence=evidence)
     usages, first = [cache_usage(r) for r in replies], replies[0]
     kw = dict(basis="documented", observed={"requests": usages}, evidence=evidence,
               expected={"second_request_read": "> 0"})
     if not any(r.total_input for r in replies):
         return unknown(check, NO_USAGE, **kw)
     if _kept(first, replies[1]):
-        return passed(check, f"第二次有 {usages[1]['read']} 个 token 按缓存算", **kw)
+        return passed(check, f"首次写入 {usages[0]['write']:,}，第 2 次读取 {usages[1]['read']:,} token", **kw)
     if _kept(first, replies[-1]):
         if moved:
-            return passed(check, f"设置不变时用得上，有 {usages[-1]['read']} 个 token 按缓存算", **kw)
+            return passed(check, f"参数不变时命中，读取 {usages[-1]['read']:,} token", **kw)
         if others and not others[-1].ok:
-            return unknown(check, "有时用得上，有时用不上，看不出为什么", **kw)
-        return anomaly(check, "minor", "第二次没用上缓存，第三次才用上，可能在几个账号之间换", **kw)
+            return unknown(check, "时而命中，原因无法判定", **kw)
+        return anomaly(check, "minor", "第 2 次未命中，第 3 次才命中，疑似在多个账号间切换", **kw)
     if any(u["write"] for u in usages):
-        return anomaly(check, "major", "每次都重新存一遍，一次也没用上，多半在几个账号之间换来换去", **kw)
-    return anomaly(check, "minor", "要求了缓存，却完全没有缓存", **kw)
+        return anomaly(check, "major", f"{len(replies)} 次请求均重新写入，0 次命中", **kw)
+    return anomaly(check, "minor", "已设置 cache_control，但写入与读取均为 0", **kw)
 
 
-def charges(sent: list[tuple[dict, Reply]]) -> Finding:
-    """Cache use nobody asked for, over every request of the run."""
-    check, looked, wrong, notes = "cache_unmarked", 0, [], []
-    extra = hour = 0
+# Read from the whole run ------------------------------------------------------
+
+def counted(ctx: Context, reply: Reply, *texts: str, extra: int = 0, margin: float = MARGIN) -> None:
+    """Note a reply whose input is known well enough to check its total."""
+    expected = expected_input(ctx.cfg.model, *texts)
+    if expected and reply.ok and reply.total_input:
+        ctx.shared.setdefault("counted", []).append((expected + extra, margin, reply))
+
+
+def totals(ctx: Context) -> Finding:
+    """The reported total of known texts. A constant surplus is an injected
+    prefix, already judged by hidden_content."""
+    check, surplus = "input_tokens", ctx.shared.get("surplus", 0)
+    if expected_input(ctx.cfg.model, "") is None:
+        return skipped(check, "该型号暂无实测基准")
+    rows = [(reply.total_input - surplus, expected, margin, reply.exchange)
+            for expected, margin, reply in ctx.shared.get("counted", ())]
+    if not rows:
+        return unknown(check, "没有可用于计量的响应")
+    # The one furthest outside what it is allowed, or else the longest text.
+    off = [row for row in rows if abs(row[0] / row[1] - 1) > row[2]]
+    seen, expected, _, exchange = max(off, key=lambda r: abs(r[0] / r[1] - 1) / r[2]) if off else max(rows, key=lambda r: r[1])
+    share = 100 * (seen / expected - 1)
+    detail = f"上报 {seen:,}，基准 {expected:,}（{share:+.1f}%）" + (f"，已扣除固定附加的 {surplus} token" if surplus else "")
+    kw = dict(basis="measured", evidence=[exchange, *(r[3] for r in rows if r[3] != exchange)],
+              observed={"input_tokens": seen, "deviation_percent": round(share, 1)}, expected={"input_tokens": expected})
+    if not off:
+        return passed(check, detail, **kw)
+    return anomaly(check, "major" if share > 0 else "minor", detail, **kw)
+
+
+def charges(sent: list[tuple[dict, Reply]]) -> list[Finding]:
+    """Cache use nobody asked for, and the lifetime of what was stored."""
+    looked, unasked, written, hour, detailed = 0, [], [], [], False
     for body, reply in sent:
         if not reply.ok or not reply.total_input:
             continue
         looked += 1
         usage = cache_usage(reply)
+        row = (reply.exchange, usage["write"], usage["read"], usage["write_1h"] or 0)
         if '"cache_control"' not in json.dumps(body) and (usage["write"] or usage["read"]):
-            extra += 1
-            wrong.append(reply.exchange)
-        elif usage["write_1h"]:
-            hour += usage["write_1h"]
-            wrong.append(reply.exchange)
+            unasked.append(row)
+        if usage["write"]:
+            written.append(row)
+            detailed = detailed or usage["write_1h"] is not None
+        if usage["write_1h"]:
+            hour.append(row)
     if not looked:
-        return unknown(check, "返回里没有写用量，没法核对")
-    if extra:
-        notes.append(f"有 {extra} 次没要求缓存，也算了缓存")
+        return [unknown(check, NO_USAGE) for check in ("cache_unrequested", "cache_ttl")]
+    return [_unrequested(looked, unasked), _ttl(written, hour, detailed)]
+
+
+def _unrequested(looked: int, rows: list[tuple]) -> Finding:
+    check, write, read = "cache_unrequested", sum(r[1] for r in rows), sum(r[2] for r in rows)
+    kw = dict(basis="documented", evidence=[r[0] for r in rows][:8], expected={"requests": 0},
+              observed={"requests": len(rows), "write": write, "read": read, "looked_at": looked})
+    if not rows:
+        return passed(check, "写入与读取均为 0", **kw)
+    parts = [f"{name} {n:,}" for name, n in (("写入", write), ("读取", read)) if n]
+    return anomaly(check, "major", f"{len(rows)} 个请求共{'、'.join(parts)} token", **kw)
+
+
+def _ttl(written: list[tuple], hour: list[tuple], detailed: bool) -> Finding:
+    check, total, long = "cache_ttl", sum(r[1] for r in written), sum(r[3] for r in hour)
+    kw = dict(basis="documented", evidence=[r[0] for r in hour or written][:8], observed={"write": total, "write_1h": long},
+              expected={"write_1h": 0})
     if hour:
-        notes.append(f"有 {hour} 个 token 被换成了更贵的 1 小时缓存")
-    kw = dict(basis="documented", evidence=wrong[:8], observed={"requests": looked, "unasked": extra, "write_1h": hour},
-              expected={"unasked": 0, "write_1h": 0})
-    return anomaly(check, "major", "；".join(notes), **kw) if notes else passed(check, f"看了 {looked} 次请求，没有乱算", **kw)
+        return anomaly(check, "major", f"{len(written)} 次写入中 {len(hour)} 次为 1 小时档，共 {long:,} token", **kw)
+    if not written:
+        return unknown(check, "本次没有缓存写入", **kw)
+    if not detailed:
+        return unknown(check, "usage 未区分 5 分钟与 1 小时档", **kw)
+    return passed(check, f"{len(written)} 次写入均为 5 分钟档", **kw)

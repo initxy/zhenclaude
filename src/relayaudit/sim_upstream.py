@@ -1,4 +1,4 @@
-"""The simulated official API: documented rules for parameters, usage, prompt
+"""The simulated upstream: documented rules for parameters, usage, prompt
 caching, signed thinking, tools and errors, and a small model that answers the
 built-in questions by reading them. Nothing here measures the real API."""
 
@@ -12,6 +12,7 @@ import struct
 import threading
 import zlib
 
+from .baselines import RATED
 from .material import GLYPHS, MARGIN, SCALE
 from .models import PROFILES
 from .probes.signature import BINDING_BETA
@@ -31,7 +32,6 @@ RECORDS_PREFIX = MIDDLE - {"claude-opus-5"} | {"claude-opus-5-6", "claude-sonnet
                                                "claude-fable-5-1", "claude-fable-5-2"}
 FIELDS = {"model", "messages", "system", "tools", "tool_choice", "thinking", "max_tokens", "stream", "metadata",
           "output_config"}
-COUNTED = {"model", "messages", "system", "tools", "tool_choice", "thinking"}
 BLOCK_FIELDS = {
     "text": {"type", "text", "cache_control"}, "thinking": {"type", "thinking", "signature"},
     "tool_use": {"type", "id", "name", "input"}, "tool_result": {"type", "tool_use_id", "content"},
@@ -61,8 +61,11 @@ def text_of(content) -> str:
     return "\n".join(b.get("text") or text_of(b.get("content") or "") for b in content or [])
 
 
-def tokens(text: str) -> int:
-    return len(re.findall(r"[A-Za-z]{1,8}|\d{1,3}|[^\sA-Za-z0-9]", text))
+def tokens(text: str, model: str) -> int:
+    """Scaled to what real replies showed for the ledger text and for a row of
+    numbers. Models before Opus 4.7 count about a quarter less."""
+    pieces = len(re.findall(r"[A-Za-z]{1,3}|\d{1,3}|\s(?=\d)|[^\sA-Za-z0-9]", text))
+    return round(pieces * (0.99 if model in RATED else 0.74))
 
 
 def prefix_hash(body: dict, upto: int) -> str:
@@ -111,7 +114,7 @@ def media_text(block: dict) -> str:
 
 
 class SimUpstream:
-    """Official behaviour, as documented."""
+    """The Messages API, as documented."""
 
     def __init__(self, seed: int = 0):
         self.rng = random.Random(seed)
@@ -121,15 +124,11 @@ class SimUpstream:
     def _id(self, prefix: str) -> str:
         return prefix + "".join(self.rng.choices("abcdefghjkmnpqrstuvwxyzABCDEFGH23456789", k=24))
 
-    def handle(self, path: str, headers: dict, body: dict, account: str = "official") -> tuple[int, object]:
+    def handle(self, path: str, headers: dict, body: dict, account: str = "pool-0") -> tuple[int, object]:
         """(status, message dict | error dict). Streaming is added later."""
         beta = headers.get("anthropic-beta", "")
         try:
             with self.lock:
-                if path.endswith("/count_tokens"):
-                    self._known(body, COUNTED)
-                    self._check(body)
-                    return 200, {"input_tokens": self._usage(body, account, cache=False)["input_tokens"]}
                 self._known(body, FIELDS)
                 return 200, self._message(beta, body, account)
         except ApiError as exc:
@@ -200,21 +199,19 @@ class SimUpstream:
 
     # Usage --------------------------------------------------------------------
 
-    def _usage(self, body: dict, account: str, cache: bool = True) -> dict:
+    def _usage(self, body: dict, account: str) -> dict:
         """Every block is a segment; a breakpoint caches all segments up to it."""
-        tools = body.get("tools")
+        tools, model = body.get("tools"), body["model"]
         mark = next((t["cache_control"] for t in tools or [] if t.get("cache_control")), None)
-        segments = [(json.dumps(tools, sort_keys=True), tokens(json.dumps(tools)) + 200, mark)] if tools else []
+        segments = [(json.dumps(tools, sort_keys=True), tokens(json.dumps(tools), model) + 330, mark)] if tools else []
         for owner, content in [("system", body.get("system")), *((m["role"], m["content"]) for m in body["messages"])]:
             for block in blocks_of(content):
                 text = media_text(block) if "source" in block else text_of([block])
                 extra = 4 if owner == "system" else 1200 if block["type"] in ("image", "document") else 0
-                segments.append((owner + text, tokens(text) + extra, block.get("cache_control")))
-        total = 9 + sum(size for _, size, _ in segments)
+                segments.append((owner + text, tokens(text, model) + extra, block.get("cache_control")))
+        total = 7 + sum(size for _, size, _ in segments)
         usage = {"input_tokens": total, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
                  "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}}
-        if not cache:
-            return usage
         # A new tool_choice, or a picture where there was none, empties the
         # messages level. Thinking and effort may empty every level.
         pictures = any(b["type"] == "image" for m in body["messages"] for b in blocks_of(m["content"]))
@@ -257,7 +254,7 @@ class SimUpstream:
             content.insert(0, {"type": "thinking", "thinking": "",
                                "signature": sign(model, account, prefix_hash(body, len(body["messages"])),
                                                  self.rng.getrandbits(48))})
-        words = tokens(text_of([b for b in content if b["type"] == "text"]))
+        words = tokens(text_of([b for b in content if b["type"] == "text"]), model)
         count = max(4, words) + (700 if content[0]["type"] == "thinking" else 0)
         if count > body["max_tokens"]:
             stop = "max_tokens"
@@ -301,14 +298,14 @@ class SimUpstream:
         return say(self._question(said, before, messages))
 
     def _question(self, said: str, before: str, messages: list[dict]) -> str:
-        if "错别字" in said:
-            return "Every line reads well. The first one could name the number to call. " * 25
         if re.search(r"your name|叫什么名字", said):
             return "I'm Claude Code, a command line tool. I help with software engineering tasks." \
                 if "Claude Code" in before else "I'm Claude, made by Anthropic. I can help you write and look things up."
         labels = re.findall(r"PLT-\w+", said)
         if labels:
             return ", ".join(labels)
+        if "notes above" in said:
+            return "The harbour store took in the most, and two deliveries went back to the supplier. " * 25
         code = re.findall(r"PKG-\w+", said)
         if code:
             return f"This is about parcel {code[-1]}."

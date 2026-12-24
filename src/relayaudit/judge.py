@@ -1,5 +1,4 @@
-"""Roll findings up into one verdict per dimension and one headline, in words
-a person can read without knowing the API.
+"""Roll findings up into one verdict per dimension and one headline.
 
 There is deliberately no total score. "The signature is forged" and "the
 stream is buffered" do not belong on the same scale, and a number hides
@@ -7,80 +6,81 @@ which one happened. A missing feature is not fraud either: gaps are counted
 apart and never decide the headline.
 """
 
-from .catalog import CHECKS, DIMENSIONS
+from .catalog import CHECKS, DIMENSIONS, NUMBERS
 from .verdict import SEVERITIES, Finding, Verdict
 
 SERIOUS = ("critical", "major")
 GAPS = "features"
+RESULTS = ("fail", "warn", "gap", "pass", "unknown", "info", "skipped")
+SIGNED = ("signature_tamper", "signature_binding")
 
 
-def gaps(findings: list[Finding]) -> list[Finding]:
-    return [f for f in findings if f.verdict is Verdict.ANOMALY and CHECKS[f.check].dimension == GAPS]
+def result_of(finding: Finding) -> str:
+    """The word a row carries: an anomaly is a failure, a warning or a gap."""
+    if finding.verdict is not Verdict.ANOMALY:
+        return finding.verdict.value
+    if CHECKS[finding.check].dimension == GAPS:
+        return "gap"
+    return "fail" if finding.severity in SERIOUS else "warn"
 
 
-def verified(findings: list[Finding]) -> bool:
-    return any(f.check == "signature_genuine" and f.verdict is Verdict.PASS for f in findings)
+def worst(counts: dict[str, int]) -> str:
+    """The result that names a group. One that only could not be decided does
+    not hide what passed."""
+    return next((r for r in RESULTS if counts[r]), "skipped")
 
 
-def ranked(anomalies: list[Finding]) -> list[str]:
-    """Each problem in plain words, worst first."""
-    return [CHECKS[f.check].problem for f in sorted(anomalies, key=lambda f: SEVERITIES.index(f.severity))]
+def tally(findings: list[Finding]) -> dict[str, int]:
+    counts = dict.fromkeys(RESULTS, 0)
+    for finding in findings:
+        counts[result_of(finding)] += 1
+    return counts
 
 
-def problems(anomalies: list[Finding]) -> str:
-    names = ranked(anomalies)
-    return "、".join(names[:3]) + (f"，还有 {len(names) - 3} 个" if len(names) > 3 else "")
-
-
-def in_brief(anomalies: list[Finding]) -> str:
-    """Short enough for a tile."""
-    names = ranked(anomalies)
-    return "、".join(names) if len(names) < 3 else f"{names[0]}等 {len(names)} 项"
-
-
-def dimension_summary(dimension: str, findings: list[Finding]) -> dict:
-    items = [f for f in findings if CHECKS[f.check].dimension == dimension]
-    counts = {v.value: sum(1 for f in items if f.verdict is v) for v in Verdict}
-    anomalies = [f for f in items if f.verdict is Verdict.ANOMALY]
-    if items and counts["skipped"] == len(items):
-        status, text = "skipped", "这次没测"
-    elif anomalies:
-        serious = any(f.severity in SERIOUS for f in anomalies)
-        status, text = "gaps" if dimension == GAPS else "anomaly" if serious else "minor", in_brief(anomalies)
-    elif dimension == "authenticity" and counts["pass"] and not verified(items):
-        status, text = "unknown", "没发现破绽，但没能请官方核对"
-    elif counts["pass"]:
-        status, text = "pass", "都能用" if dimension == GAPS else "没发现问题"
-    elif counts["info"] and not counts["unknown"]:
-        status, text = "info", next(f.detail for f in items if f.verdict is Verdict.INFO)
-    else:
-        status, text = "unknown", "看不出来"
-    return {"status": status, "text": text, "counts": counts}
+def _names(findings: list[Finding], *results: str) -> str:
+    found = sorted((f for f in findings if result_of(f) in results), key=lambda f: SEVERITIES.index(f.severity))
+    return "；".join(CHECKS[f.check].problem for f in found)
 
 
 def dimensions(findings: list[Finding]) -> list[dict]:
-    return [{"id": key, "name": name, "about": about, **dimension_summary(key, findings)}
-            for key, name, about in DIMENSIONS]
+    rows = []
+    for number, (key, name, about) in enumerate(DIMENSIONS, 1):
+        items = [f for f in findings if CHECKS[f.check].dimension == key]
+        counts = tally(items)
+        rows.append({"id": key, "number": str(number), "name": name, "about": about, "status": worst(counts), "counts": counts})
+    return rows
 
 
-def headline(findings: list[Finding], stopped: str | None = None, canned: bool = False) -> dict:
-    missing = gaps(findings)
-    anomalies = [f for f in findings if f.verdict is Verdict.ANOMALY and f not in missing]
-    serious = [f for f in anomalies if f.severity in SERIOUS]
-    genuine = verified(findings)
-    cut = f"没有测完：{stopped}。" if stopped else ""
-    if serious:
-        return {"verdict": "anomaly", "title": f"发现 {len(serious)} 个问题", "summary": f"{problems(serious)}。{cut}"}
-    if canned:
-        return {"verdict": "unverified", "title": "没测成，它一直在自动回复",
-                "summary": "问了几个不同的问题，回的都是同一句话，不像是模型在回答。这次看不出真假。"}
-    small = f"{problems(anomalies)}。" if anomalies else ""
-    if stopped:
-        return {"verdict": "unverified", "title": "没有测完", "summary": f"{stopped}。{small or '测过的部分没发现问题。'}"}
-    if anomalies:
-        doubt = "" if genuine else "没能请官方核对签名，模型真假还不能肯定。"
-        return {"verdict": "minor", "title": f"有 {len(anomalies)} 个小毛病", "summary": f"{small}{doubt}"}
-    if genuine:
-        return {"verdict": "clean", "title": "没发现问题", "summary": "官方认可它的签名，其他也都正常。"}
-    return {"verdict": "unverified", "title": "没发现问题，但不能打包票",
-            "summary": "没能请官方核对签名，模型真假还不能完全肯定。"}
+def headline(findings: list[Finding], stopped: str | None = None, cause: dict | None = None) -> dict:
+    """`cause` is the failure that ended the run, as failures.summarise puts it."""
+    counts = tally(findings)
+    failed = "，".join(f"{counts[key]} 项{word}" for key, word in (("fail", "不通过"), ("warn", "警告")) if counts[key])
+    named = _names(findings, "fail", "warn")
+    cut = f"检测中断：{cause['name'] if cause else stopped}" if stopped or cause else ""
+    if counts["fail"]:
+        return {"verdict": "anomaly", "title": failed, "summary": f"{named}。{f'{cut}。' if cut else ''}"}
+    if cause and (cause["kind"] == "stock" or not counts["pass"] + counts["warn"]):
+        return {"verdict": "unreachable", "title": f"无法检测：{cause['name']}", "summary": cause["todo"]}
+    if cut:
+        left = cause["todo"] if cause else f"{counts['skipped']} 项未检测。"
+        return {"verdict": "unverified", "title": cut, "summary": f"{f'{failed}：{named}。' if failed else ''}{left}"}
+    if counts["warn"]:
+        return {"verdict": "minor", "title": failed, "summary": f"{named}。"}
+    signed = {f.check: f.verdict for f in findings if f.check in SIGNED}
+    if signed.get(SIGNED[0]) is Verdict.PASS and signed.get(SIGNED[1]) in (Verdict.PASS, Verdict.SKIPPED):
+        return {"verdict": "clean", "title": "未发现异常",
+                "summary": f"{counts['pass']} 项通过" + (f"，{counts['unknown']} 项无法判定" if counts["unknown"] else "") + "。"}
+    return {"verdict": "unverified", "title": "未发现异常，签名未核验",
+            "summary": f"{counts['pass']} 项通过；未取得可核验的思考签名，模型真实性无法判定。"}
+
+
+def finding_dict(finding: Finding) -> dict:
+    check, result = CHECKS[finding.check], result_of(finding)
+    wrong = finding.severity is not None
+    return {
+        "id": check.id, "number": NUMBERS[check.id], "dimension": check.dimension, "title": check.title,
+        "result": result, "severity": finding.severity, "detail": finding.detail, "standard": check.standard,
+        "method": check.method, "problem": check.problem if wrong else "", "advice": check.advice if wrong else "",
+        "basis": finding.basis, "observed": finding.observed, "expected": finding.expected,
+        "evidence": list(dict.fromkeys(finding.evidence)),
+    }

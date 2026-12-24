@@ -15,7 +15,6 @@ class Context:
     cfg: Config
     profile: ModelProfile
     target: Session
-    official: Session | None
     bank: PromptBank
     rng: random.Random
     shared: dict = field(default_factory=dict)
@@ -33,7 +32,3 @@ class Context:
         if effort and self.profile.effort:
             body["output_config"] = {"effort": effort}
         return body
-
-
-def tolerance(expected: int) -> int:
-    return max(3, int(expected * 0.02))

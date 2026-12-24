@@ -10,7 +10,7 @@ from unittest import mock
 from relayaudit import cli
 from relayaudit.runner import run_audit
 from relayaudit.sim import PRESETS, SimClient, SimRelay, SimUpstream
-from support import KEY, OFFICIAL
+from support import KEY
 
 
 class Terminal(io.StringIO):
@@ -20,19 +20,17 @@ class Terminal(io.StringIO):
 
 class CommandLine(unittest.TestCase):
     def call(self, *args, preset="honest", stderr=None):
-        upstream = SimUpstream(1)
-        run = partial(run_audit, target_client=SimClient(SimRelay(upstream, **PRESETS[preset])),
-                      official_client=SimClient(upstream), seed=1, sleep=lambda s: None)
+        run = partial(run_audit, client=SimClient(SimRelay(SimUpstream(1), **PRESETS[preset])), seed=1, sleep=lambda s: None)
         out, err = io.StringIO(), stderr or io.StringIO()
         with mock.patch.object(cli, "run_audit", run), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = cli.main(["--base-url", "https://relay.example", "--key", KEY, "--official-key", OFFICIAL, *args])
+            code = cli.main(["--base-url", "https://relay.example", "--key", KEY, *args])
         return code, out.getvalue(), err.getvalue()
 
     def test_progress_is_drawn_on_a_terminal_only(self):
         code, out, err = self.call(stderr=Terminal())
         self.assertEqual(code, 0)
-        self.assertIn("没发现问题", out)
-        self.assertRegex(err, r"\[\d+/约 15\] ")
+        self.assertIn("未发现异常", out)
+        self.assertRegex(err, r"\[\d+/约 16\] ")
         self.assertEqual(self.call()[2], "")
 
     def test_formats_and_exit_code(self):

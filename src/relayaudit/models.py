@@ -1,8 +1,7 @@
 """Per-model rules the probes rely on.
 
 Everything here comes from Anthropic's public documentation, recorded on
-RULES_RECORDED. None of it has been calibrated against the live API yet, so
-reports carry `rules.calibrated = false` until CALIBRATED_ON is set.
+RULES_RECORDED. What was measured on real replies is in baselines.py.
 
 - cache_min:     smallest cacheable prefix in tokens
 - thinking:      request value that lets the model think
@@ -17,7 +16,6 @@ reports carry `rules.calibrated = false` until CALIBRATED_ON is set.
 from dataclasses import dataclass
 
 RULES_RECORDED = "2026-12-23"
-CALIBRATED_ON: str | None = None
 
 ADAPTIVE = {"type": "adaptive"}
 # The 4.6 models return a summary of the reasoning unless told not to. An audit
