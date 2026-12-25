@@ -1,9 +1,11 @@
 """Redaction of every secret the tool handles, applied before anything is
 shown, logged or written to a report."""
 
+import re
 from typing import Any, Iterable
 
 PLACEHOLDER = "[redacted]"
+KEY_SHAPES = (re.compile(r"sk-ant-[A-Za-z0-9_-]{12,}"), re.compile(r"sk-[A-Za-z0-9_-]{20,}"))
 
 
 class Redactor:
@@ -13,6 +15,8 @@ class Redactor:
     def text(self, value: str) -> str:
         for secret in self._secrets:
             value = value.replace(secret, PLACEHOLDER)
+        for pattern in KEY_SHAPES:
+            value = pattern.sub(PLACEHOLDER, value)
         return value
 
     def jsonish(self, value: Any) -> Any:

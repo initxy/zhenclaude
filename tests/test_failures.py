@@ -164,10 +164,14 @@ class Explained(unittest.TestCase):
         self.assertIn("限流", report["stopped_early"])
 
     def test_one_hiccup_is_noted_and_does_not_alarm(self):
-        relay, calls = SimRelay(SimUpstream(1)), iter(range(10**6))
+        relay, injected = SimRelay(SimUpstream(1)), []
 
         def answer(request):
-            return (529, {"error": {"message": "overloaded"}}) if next(calls) == 4 else relay.handle("/v1/messages", {}, request)
+            # A real tool request is retried; synthetic 4xx probes are not.
+            if request.get("tools") and not injected:
+                injected.append(True)
+                return 529, {"error": {"message": "overloaded"}}
+            return relay.handle("/v1/messages", {}, request)
         notes = []
         report = audit(target=SimClient(Scripted(answer)), on_progress=lambda s: notes.append(s["note"]))
         self.assertEqual((report["trouble"][0]["recovered"], report["trouble"][0]["count"]), (True, 1))

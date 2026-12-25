@@ -130,6 +130,10 @@ class Session:
         self.canned: set[str] = set()
         # (exchange, failure, whether the second try went through)
         self.failures: list[tuple[str, Failure, bool]] = []
+        # Every HTTP attempt, including transient failures and retries, with
+        # its request body. Final-reply accounting is not enough for security
+        # scans or for usage reported by a failed attempt.
+        self.attempts: list[tuple[dict, Reply]] = []
 
     def _pause(self, seconds: float) -> None:
         """Sleep in short steps, so cancelling does not have to wait."""
@@ -169,7 +173,9 @@ class Session:
             failure = from_exception(exc)
             exchange = self._transcript.add(**log, error=f"{type(exc).__name__}: {exc}"[:300], failure=failure)
             self.failures.append((exchange, failure, False))
-            return Reply(exchange, 0, {}, None, failure=failure)
+            reply = Reply(exchange, 0, {}, None, failure=failure)
+            self.attempts.append((body, reply))
+            return reply
         text = decode(response.body, response.headers.get("content-encoding")).decode("utf-8", "replace")
         events, problems = [], []
         if "event-stream" in response.headers.get("content-type", "") or text.startswith(("event:", "data:")):
@@ -190,12 +196,15 @@ class Session:
             exchange = self._transcript.add(**log, response=response, text=text, failure=failure)
             if failure:
                 self.failures.append((exchange, failure, False))
-        return Reply(exchange, failure.status if failure else response.status, response.headers, message, events,
-                     problems, text, response, failure)
+        reply = Reply(exchange, failure.status if failure else response.status, response.headers, message, events,
+                      problems, text, response, failure)
+        self.attempts.append((body, reply))
+        return reply
 
-    def _call(self, path: str, body: dict, purpose: str, beta=None, once=False, fine=()) -> Reply:
+    def _call(self, path: str, body: dict, purpose: str, beta=None, once=False, fine=(),
+              repeat_sample: bool = False, count_refusal: bool = True) -> Reply:
         reply = self._send(path, body, purpose, beta, fine)
-        self._watch(reply, body)
+        self._watch(reply, body, note_answer=not repeat_sample, count_refusal=count_refusal)
         tried = []
         while self._busy(reply) and (reply.status in LIMITED or not once):
             wait = self._back_off(reply, len(tried))
@@ -209,7 +218,7 @@ class Session:
                 self._on_wait(f"{reply.failure.name}，{wait:.0f} 秒后重试")
             self._pause(wait)
             reply = self._send(path, body, purpose + "（重试）", beta, fine)
-            self._watch(reply, body)
+            self._watch(reply, body, note_answer=not repeat_sample, count_refusal=count_refusal)
         if reply.ok and tried:
             self.failures = [(i, f, done or i in tried) for i, f, done in self.failures]
         return reply
@@ -233,14 +242,15 @@ class Session:
             self._budget.halt(f"中转要求等待 {wait:.0f} 秒", reply.failure.kind)
         return min(wait, MAX_WAIT)
 
-    def _watch(self, reply: Reply, body: dict) -> None:
+    def _watch(self, reply: Reply, body: dict, note_answer: bool = True, count_refusal: bool = True) -> None:
         """Notice a refusal, and a relay that locks the key half way: what
         fails after that says nothing about the feature being tried."""
         if reply.ok:
             self._worked = True
             self._budget.note_success()
-            self._note_answer(reply, body)
-            if reply.stop_reason == "refusal":
+            if note_answer:
+                self._note_answer(reply, body)
+            if reply.stop_reason == "refusal" and count_refusal:
                 self._budget.note_refusal()
         elif reply.status in LOCKED and self._worked:
             simple = {"model": body.get("model"), "max_tokens": 16,
@@ -269,7 +279,10 @@ class Session:
                     exchange["failure"] = {"kind": "stock", "name": KINDS["stock"].name}
             self.stock_answer = said[:200]
 
-    def messages(self, body: dict, purpose: str, *, beta=None, once=False, fine: tuple = ()) -> Reply:
+    def messages(self, body: dict, purpose: str, *, beta=None, once=False, fine: tuple = (),
+                 repeat_sample: bool = False, count_refusal: bool = True) -> Reply:
         """once: a failure is an expected answer here, so do not try again.
-        fine: the statuses that are the right answer to this request."""
-        return self._call("/v1/messages", body, purpose, beta, once, fine)
+        fine: the statuses that are the right answer to this request.
+        repeat_sample: deliberate repeated question, exempt from canned-answer detection.
+        count_refusal: security probes can disable this so their refusals stop only that check."""
+        return self._call("/v1/messages", body, purpose, beta, once, fine, repeat_sample, count_refusal)

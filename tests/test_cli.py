@@ -30,7 +30,7 @@ class CommandLine(unittest.TestCase):
         code, out, err = self.call(stderr=Terminal())
         self.assertEqual(code, 0)
         self.assertIn("未发现异常", out)
-        self.assertRegex(err, r"\[\d+/约 16\] ")
+        self.assertRegex(err, r"\[\d+/约 22\] ")
         self.assertEqual(self.call()[2], "")
 
     def test_formats_and_exit_code(self):

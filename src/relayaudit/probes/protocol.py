@@ -26,10 +26,11 @@ NO_SUCH_EFFORT = "highest"
 
 
 def run(ctx: Context) -> Iterator[Finding]:
-    stream = ctx.target.messages(
-        ctx.body(ctx.bank.ask("count", ctx.rng, n=COUNT_TO), max_tokens=4096), f"流式输出 · 数字 1–{COUNT_TO}")
+    body = ctx.body(ctx.bank.ask("count", ctx.rng, n=COUNT_TO), max_tokens=4096)
+    stream = ctx.target.messages(body, f"流式输出 · 数字 1–{COUNT_TO}")
     ctx.shared["stream"] = stream
     yield _events(stream)
+    yield _stream_consistency(ctx, body, stream)
     yield _timing(stream)
     yield _output_tokens(ctx, stream)
     yield _unknown_model(ctx)
@@ -54,13 +55,39 @@ def _events(reply: Reply) -> Finding:
               observed={"events": len(kinds), "missing_events": missing, "problems": reply.problems[:5],
                         "missing_numbers": lost[:20]})
     if missing:
+        if reply.response and reply.response.truncated:
+            return unknown(check, f"连接在事件完整结束前中断，缺少 {'、'.join(missing)}；不能据此判定网关重写 SSE", **kw)
         return anomaly(check, "major", f"缺少事件 {'、'.join(missing)}", **kw)
     if first != sorted(first) or reply.problems:
+        if reply.response and reply.response.truncated:
+            return unknown(check, "连接提前中断，流式事件不完整；无法区分传输中断与协议改写", **kw)
         return anomaly(check, "major", f"事件顺序或结构有误（{(reply.problems or ['顺序'])[0][:80]}）", **kw)
     # More than half gone is the model abbreviating, not the relay losing text.
     if lost and reply.stop_reason == "end_turn" and len(lost) <= COUNT_TO // 2:
         return anomaly(check, "minor", f"事件完整，但 {COUNT_TO} 个数字缺少 {len(lost)} 个", **{**kw, "basis": "heuristic"})
     return passed(check, f"共 {len(kinds)} 个事件，数字{'完整' if not lost else '未全部输出'}", **kw)
+
+
+def _stream_consistency(ctx: Context, body: dict, streamed: Reply) -> Finding:
+    check = "stream_nonstream"
+    if not streamed.ok or not streamed.total_input:
+        return unknown(check, "流式请求没有可比较的输入用量", evidence=[streamed.exchange])
+    plain = ctx.target.messages({**body, "stream": False}, "流式对照 · 非流式相同请求")
+    kw = dict(evidence=[streamed.exchange, plain.exchange], basis="documented",
+              expected={"model": body["model"], "total_input": streamed.total_input},
+              observed={"stream_model": (streamed.message or {}).get("model"),
+                        "plain_model": (plain.message or {}).get("model"),
+                        "stream_input": streamed.total_input, "plain_input": plain.total_input})
+    if not plain.ok:
+        return unknown(check, f"非流式请求未成功（{plain.why()}）", **kw)
+    if not plain.total_input:
+        return unknown(check, "非流式响应缺少输入用量", **kw)
+    if (plain.message or {}).get("model") != (streamed.message or {}).get("model") \
+            or plain.total_input != streamed.total_input:
+        return anomaly(check, "minor",
+                       f"流式输入 {streamed.total_input:,}、非流式 {plain.total_input:,} token；"
+                       f"型号分别为 {(streamed.message or {}).get('model')} 与 {(plain.message or {}).get('model')}", **kw)
+    return passed(check, f"两种方式均为 {plain.total_input:,} 输入 token，型号一致", **kw)
 
 
 def _timing(reply: Reply) -> Finding:
@@ -240,7 +267,7 @@ def extras(sent: Sent) -> Finding:
         return unknown(check, "没有可供检索的回答")
     kw = dict(basis="heuristic", evidence=evidence[:8], observed={"answers": looked, "extras": sorted(found)[:8]})
     if found:
-        return anomaly(check, "major", f"{looked} 个回答中 {len(evidence)} 个包含 {'、'.join(sorted(found)[:3])[:160]}", **kw)
+        return anomaly(check, "minor", f"{looked} 个回答中 {len(evidence)} 个包含 {'、'.join(sorted(found)[:3])[:160]}；可能来自模型主动引用或中转附加内容", **kw)
     return passed(check, f"检索 {looked} 个回答，未发现", **kw)
 
 
@@ -267,10 +294,17 @@ def errors(sent: Sent) -> Finding:
     return passed(check, f"{len(looked)} 个 4xx 响应结构完整" + (f"；error.type 含自定义值 {'、'.join(sorted(own)[:2])}" if own else ""), **kw)
 
 
+def _percentile(values: list[int], fraction: float) -> int:
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, round((len(ordered) - 1) * fraction)))]
+
+
 def speed(sent: Sent, stream: Reply | None) -> list[Finding]:
     waits = [r.response.ttfb_ms for _, r in sent if r.ok and r.response]
-    first = info("ttfb", f"中位数 {median(waits) / 1000:.1f} 秒，最长 {max(waits) / 1000:.1f} 秒",
-                 observed={"median_ms": int(median(waits)), "max_ms": max(waits), "samples": len(waits)}) \
+    first = info("ttfb", f"中位数 {median(waits) / 1000:.1f} 秒，p95 {_percentile(waits, .95) / 1000:.1f} 秒，"
+                         f"最长 {max(waits) / 1000:.1f} 秒",
+                 observed={"median_ms": int(median(waits)), "p95_ms": _percentile(waits, .95),
+                           "max_ms": max(waits), "samples": len(waits)}) \
         if waits else skipped("ttfb", "没有成功的请求")
     timed = stream.response if stream is not None and stream.ok and stream.events else None
     span = timed.total_ms - timed.ttfb_ms if timed else 0
@@ -279,5 +313,11 @@ def speed(sent: Sent, stream: Reply | None) -> list[Finding]:
     if not count or span < AT_ONCE_MS:
         return [first, skipped("throughput", "没有可用于测速的流式响应")]
     rate = count / (span / 1000)
-    return [first, info("throughput", f"{rate:.0f} token/秒（{count} token，{span / 1000:.1f} 秒）", evidence=[stream.exchange],
-                        observed={"tokens_per_s": round(rate, 1), "output_tokens": count, "span_ms": span})]
+    times = [t for t, _ in timed.chunks]
+    gaps = [b - a for a, b in zip(times, times[1:]) if b > a]
+    tpot = span / count
+    kw = dict(evidence=[stream.exchange], observed={"tokens_per_s": round(rate, 1), "output_tokens": count,
+                                                    "span_ms": span, "tpot_ms": round(tpot, 1),
+                                                    "chunk_gap_p95_ms": _percentile(gaps, .95) if gaps else None})
+    return [first, info("throughput", f"{rate:.0f} token/秒（{count} token，{span / 1000:.1f} 秒，"
+                                      f"平均每 token {tpot:.0f} 毫秒）", **kw)]

@@ -17,7 +17,7 @@ from collections.abc import Iterator
 
 from ..baselines import TOOL_TOKENS, expected_input
 from ..material import digits_png, ledger
-from ..session import Reply
+from ..session import Reply, Session
 from ..verdict import Finding, anomaly, passed, skipped, unknown
 from . import Context
 
@@ -56,8 +56,7 @@ def run(ctx: Context) -> Iterator[Finding]:
         return code, question, ctx.target.messages(body, f"缓存 · {purpose}")
 
     old, question, first = ask("首次写入")
-    if shop in first.text:  # the system prompt did arrive
-        counted(ctx, first, system[0]["text"], question, extra=TOOL_TOKENS, margin=WIDE)
+    counted(ctx, first, system[0]["text"], question, extra=TOOL_TOKENS, margin=WIDE)
     new, _, second = ask("第 2 次读取，变更 tool_choice", **NO_TOOLS)
     varied = second.status != 400
     if not varied:  # it does not know the setting
@@ -115,8 +114,12 @@ def _system_prompt(shop: str, replies: list[Reply], in_place: bool | None, more:
     blocked = [r.no_answer() for r in replies if r.no_answer()]
     if blocked:
         return unknown(check, blocked[0], evidence=evidence)
-    return anomaly(check, "minor", "2 次回答均未执行 system 中的指令", basis="heuristic", evidence=evidence,
-                   observed={"replies": [r.text[:200] for r in replies]}, expected={"contains": shop})
+    # A soft formatting instruction is not proof of delivery. Cache misses can
+    # also come from account routing or incomplete usage accounting.
+    return unknown(check, "回答未遵循编号指令；软性指令可能未被模型执行，缓存异常也不能单独证明 system 被删除或截断",
+                  basis="heuristic", evidence=evidence + more,
+                  observed={"contains_shop": False, "kept_after_a_change": in_place is not False},
+                  expected={"contains": shop},)
 
 
 def _fresh(reply: Reply, old: str, new: str) -> Finding:
@@ -170,27 +173,45 @@ def _read(replies: list[Reply], others: list[Reply], moved: bool) -> Finding:
 def counted(ctx: Context, reply: Reply, *texts: str, extra: int = 0, margin: float = MARGIN) -> None:
     """Note a reply whose input is known well enough to check its total."""
     expected = expected_input(ctx.cfg.model, *texts)
-    if expected and reply.ok and reply.total_input:
-        ctx.shared.setdefault("counted", []).append((expected + extra, margin, reply))
+    if reply.ok and reply.total_input and (expected or ctx.cfg.official_key):
+        ctx.shared.setdefault("counted", []).append(((expected or 0) + extra, margin, reply))
 
 
-def totals(ctx: Context) -> Finding:
+def totals(ctx: Context, references: dict[str, int] | None = None) -> Finding:
     """The reported total of known texts. A constant surplus is an injected
-    prefix, already judged by hidden_content."""
+    prefix, already judged by hidden_content. Optional official count_tokens
+    values replace the measured estimate for the requests that have one."""
     check, surplus = "input_tokens", ctx.shared.get("surplus", 0)
-    if expected_input(ctx.cfg.model, "") is None:
-        return skipped(check, "该型号暂无实测基准")
-    rows = [(reply.total_input - surplus, expected, margin, reply.exchange)
-            for expected, margin, reply in ctx.shared.get("counted", ())]
+    references = references or {}
+    if expected_input(ctx.cfg.model, "") is None and not references:
+        return skipped(check, "该型号暂无实测基准，也没有官方 count_tokens 对照")
+    rows = []
+    for expected, margin, reply in ctx.shared.get("counted", ()):
+        reference = references.get(reply.exchange)
+        if reference:
+            expected, official = reference, True
+        elif expected:
+            official = False
+        else:
+            continue
+        rows.append((expected, margin, reply, official))
     if not rows:
         return unknown(check, "没有可用于计量的响应")
     # The one furthest outside what it is allowed, or else the longest text.
-    off = [row for row in rows if abs(row[0] / row[1] - 1) > row[2]]
-    seen, expected, _, exchange = max(off, key=lambda r: abs(r[0] / r[1] - 1) / r[2]) if off else max(rows, key=lambda r: r[1])
-    share = 100 * (seen / expected - 1)
-    detail = f"上报 {seen:,}，基准 {expected:,}（{share:+.1f}%）" + (f"，已扣除固定附加的 {surplus} token" if surplus else "")
-    kw = dict(basis="measured", evidence=[exchange, *(r[3] for r in rows if r[3] != exchange)],
-              observed={"input_tokens": seen, "deviation_percent": round(share, 1)}, expected={"input_tokens": expected})
+    off = [row for row in rows if abs((row[2].total_input - surplus) / row[0] - 1) > row[1]]
+    seen_expected, margin, reply, official = max(
+        off, key=lambda r: abs((r[2].total_input - surplus) / r[0] - 1) / r[1]) if off \
+        else max(rows, key=lambda r: r[0])
+    seen = reply.total_input - surplus
+    share = 100 * (seen / seen_expected - 1)
+    source = "官方 count_tokens" if official else "基准"
+    detail = f"上报 {seen:,}，{source} {seen_expected:,}（{share:+.1f}%）" + (f"，已扣除固定附加的 {surplus} token" if surplus else "")
+    kw = dict(basis="official" if official else "measured",
+              evidence=[reply.exchange, *(r[2].exchange for r in rows if r[2] != reply)],
+              observed={"input_tokens": seen, "reference_tokens": seen_expected,
+                        "reference": "official" if official else "measured",
+                        "official_counts": references, "deviation_percent": round(share, 1)},
+              expected={"input_tokens": seen_expected})
     if not off:
         return passed(check, detail, **kw)
     return anomaly(check, "major" if share > 0 else "minor", detail, **kw)
@@ -224,7 +245,66 @@ def _unrequested(looked: int, rows: list[tuple]) -> Finding:
     if not rows:
         return passed(check, "写入与读取均为 0", **kw)
     parts = [f"{name} {n:,}" for name, n in (("写入", write), ("读取", read)) if n]
-    return anomaly(check, "major", f"{len(rows)} 个请求共{'、'.join(parts)} token", **kw)
+    return anomaly(check, "minor", f"{len(rows)} 个请求共{'、'.join(parts)} token；可能是网关自动缓存或计费策略，需核对实际账单", **kw)
+
+
+def cross_key(ctx: Context, other: Session) -> list[Finding]:
+    """Compare two keys on the same unique prefix and then test cache sharing.
+    A B hit is a sharing signal, not proof: both keys may belong to the same
+    upstream account or organisation."""
+    minimum = ctx.profile.cache_min or 1024
+    system = [{"type": "text", "cache_control": {"type": "ephemeral"},
+               "text": ledger(ctx.rng, int(minimum * 1.5), ctx.token("ISO-", 8))}]
+    body = ctx.body(ctx.bank.ask("parcel", ctx.rng, code=ctx.token("PKG-", 8)),
+                    max_tokens=64, effort=None, system=system)
+    first = ctx.target.messages(body, "跨 Key 对照 · Key A 写入")
+    second = other.messages(body, "跨 Key 对照 · Key B 首次读取")
+    third = ctx.target.messages(body, "跨 Key 对照 · Key A 复查")
+    evidence = [first.exchange, second.exchange, third.exchange]
+    common = dict(evidence=evidence, basis="observed",
+                  observed={"a_model": (first.message or {}).get("model"),
+                            "b_model": (second.message or {}).get("model"),
+                            "a_input": first.total_input, "b_input": second.total_input,
+                            "a_write": first.tokens("cache_creation_input_tokens"),
+                            "b_read": second.tokens("cache_read_input_tokens"),
+                            "a_read": third.tokens("cache_read_input_tokens")})
+    model_kw = {**common, "expected": {"a_model": "same as B"}}
+    if not first.ok or not second.ok:
+        model_finding = unknown("key_model_consistency", "两个 Key 未都成功返回，无法比较型号", **model_kw)
+    elif not isinstance((first.message or {}).get("model"), str) or not isinstance((second.message or {}).get("model"), str):
+        model_finding = unknown("key_model_consistency", "响应缺少可比较的 model 字段", **model_kw)
+    elif (first.message or {}).get("model") != (second.message or {}).get("model"):
+        model_finding = anomaly("key_model_consistency", "minor",
+                                f"相同请求分别返回 {(first.message or {}).get('model')} 与 {(second.message or {}).get('model')}", **model_kw)
+    else:
+        model_finding = passed("key_model_consistency", f"两个 Key 均返回 {(first.message or {}).get('model')}", **model_kw)
+
+    usage_kw = {**common, "expected": {"total_input": "same口径"}}
+    if not first.ok or not second.ok or not first.total_input or not second.total_input:
+        usage_finding = unknown("key_input_consistency", "两个 Key 未都返回完整输入用量", **usage_kw)
+    else:
+        deviation = abs(first.total_input - second.total_input) / max(first.total_input, 1)
+        usage_kw["observed"]["deviation_percent"] = round(100 * deviation, 1)
+        if deviation > 0.06:
+            usage_finding = anomaly("key_input_consistency", "minor",
+                                    f"相同请求的输入总量相差 {100 * deviation:.1f}%（A {first.total_input:,}，B {second.total_input:,}）", **usage_kw)
+        else:
+            usage_finding = passed("key_input_consistency",
+                                   f"输入总量分别为 {first.total_input:,} 与 {second.total_input:,}", **usage_kw)
+
+    check = "cache_isolation"
+    kw = {**common, "expected": {"b_read": 0, "a_read": "> 0"}}
+    for reply, name in ((first, "Key A"), (second, "Key B"), (third, "Key A")):
+        if not reply.ok:
+            cache_finding = unknown(check, f"{name} 请求未成功（{reply.why()}）", **kw)
+            return [model_finding, usage_finding, cache_finding]
+    if second.tokens("cache_read_input_tokens") > 0:
+        cache_finding = anomaly(check, "minor", "Key B 首次请求读到了 Key A 刚写入的缓存；可能共享上游账号、组织缓存或路由，需结合账号归属核实", **kw)
+    elif third.tokens("cache_read_input_tokens") > 0:
+        cache_finding = passed(check, "Key B 未读到 Key A 的缓存，Key A 随后可以命中", **kw)
+    else:
+        cache_finding = unknown(check, "Key A 复查也未命中，无法区分账号路由变化与缓存隔离", **kw)
+    return [model_finding, usage_finding, cache_finding]
 
 
 def _ttl(written: list[tuple], hour: list[tuple], detailed: bool) -> Finding:
@@ -232,7 +312,7 @@ def _ttl(written: list[tuple], hour: list[tuple], detailed: bool) -> Finding:
     kw = dict(basis="documented", evidence=[r[0] for r in hour or written][:8], observed={"write": total, "write_1h": long},
               expected={"write_1h": 0})
     if hour:
-        return anomaly(check, "major", f"{len(written)} 次写入中 {len(hour)} 次为 1 小时档，共 {long:,} token", **kw)
+        return anomaly(check, "minor", f"{len(written)} 次写入中 {len(hour)} 次为 1 小时档，共 {long:,} token；可能是网关策略，需核对缓存收益与账单", **kw)
     if not written:
         return unknown(check, "本次没有缓存写入", **kw)
     if not detailed:

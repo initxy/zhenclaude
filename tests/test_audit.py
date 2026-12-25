@@ -87,7 +87,7 @@ FAULTS = (
     ({"foreign_ids": 1}, {"message_id"}, set()),
     ({"foreign_ids": 5}, {"message_id"}, set()),
     ({"accounts": 3}, {"cache_read", "thinking_roundtrip"}, {"cache_multiturn"}),
-    ({"replay_responses": True}, {"cache_read", "fresh_reply"}, set()),
+    ({"replay_responses": True}, {"cache_read", "fresh_reply"}, {"cache_multiturn"}),
     ({"advert": "https://cheap.example"}, {"reply_extras"}, set()),
     ({"inflate": 1.1}, {"input_tokens"}, set()),
     ({"inflate": 0.8}, {"input_tokens"}, set()),
@@ -97,17 +97,25 @@ FAULTS = (
     ({"force_1h": True}, {"cache_ttl"}, set()),
     ({"lose_chunks": True}, {"sse_events"}, set()),
     ({"equal_chunks": True}, {"stream_timing"}, set()),
-    ({"rename_tools": True}, {"tool_call"}, set()),
+    ({"rename_tools": True}, {"tool_call", "parallel_tools"}, set()),
     ({"least_output": 1024}, {"max_tokens"}, set()),
     ({"plain_errors": True}, {"error_format"}, set()),
     ({"flat_effort": True}, set(), {"effort"}),
+    ({"ignore_stop": True}, {"stop_sequence"}, set()),
+    ({"ignore_tool_choice_none": True}, {"tool_choice_none"}, set()),
+    ({"strip_output_config": True}, {"structured_output"}, set()),
+    ({"wrong_quality": True}, set(), {"quality_canary"}),
+    ({"nonstream_inflate": 1.5}, {"stream_nonstream"}, set()),
     ({"keep_words": 20_000}, set(), {"long_context"}),
-    ({"forget": True}, {"signature_tamper", "tool_call"}, {"history"}),
+    ({"forget": True}, {"signature_tamper", "tool_call", "parallel_tools"}, {"history"}),
     ({"no_media": True}, set(), {"image_base64", "pdf_base64"}),
     ({"no_builtin_tools": True}, set(), {"web_search"}),
-    ({"ignore_system": True}, {"system_prompt", "cache_read"}, {"cache_multiturn", "input_tokens"}),
+    ({"ignore_system": True}, {"input_tokens", "cache_read"}, {"cache_multiturn"}),
 )
 MEASURED_ONLY = {"ttfb", "throughput", "success_rate"}
+OPT_IN = {"security_prompt_extraction", "security_indirect_injection", "security_tool_result",
+          "security_error_leak", "behavior_fingerprint", "key_model_consistency",
+          "key_input_consistency", "cache_isolation", "tokenizer_families"}
 
 
 class Faults(unittest.TestCase):
@@ -122,7 +130,7 @@ class Faults(unittest.TestCase):
     def test_every_check_that_judges_has_a_fault_that_it_finds(self):
         """model_echo is the exception: test_probes gives it a reply with another name."""
         found = set().union(*(standard | more for _, standard, more in FAULTS))
-        self.assertEqual(set(CHECKS) - MEASURED_ONLY - found, {"model_echo"})
+        self.assertEqual(set(CHECKS) - MEASURED_ONLY - OPT_IN - {"behavior_fingerprint"} - found, {"model_echo"})
 
     def test_one_injected_prompt_is_one_problem(self):
         report = audit({"inject_system": HIDDEN}, mode="deep")
@@ -210,7 +218,7 @@ class GoesEasyOnTheRelay(unittest.TestCase):
 
 
 COLLOQUIAL = re.compile(r"偷|小白|塞|假装|悄悄|看不出来|说不准|对不上|没测成|怎么办|是不是|有没有|多半|老是|搞|挺|呀|哦|啦|！|真假|用不了|你的|我们|就停下")
-COMPARISON = re.compile(r"官方对照|官方核对|官方 ?Key|请官方|发给官方")
+COMPARISON = re.compile(r"已在官方 API 逐项验证|官方逐项核对")
 
 
 class Wording(unittest.TestCase):
@@ -266,6 +274,7 @@ class ReportContract(unittest.TestCase):
         self.assertEqual(len(owned), len(set(owned)))
         self.assertEqual(set(CHECKS) - set(owned), {
             "model_echo", "message_id", "reply_extras", "error_format", "input_tokens", "cache_unrequested", "cache_ttl",
+            "security_error_leak", "key_model_consistency", "key_input_consistency", "cache_isolation",
             *MEASURED_ONLY})
 
     def test_text_and_markdown_name_every_problem_with_its_standard(self):

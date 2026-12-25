@@ -28,6 +28,7 @@ SEVERITIES = ("critical", "major", "minor")
 # What a verdict rests on, strongest first.
 BASES = {
     "documented": "官方文档",
+    "official": "官方实测",
     "measured": "实测基准",
     "observed": "直接观测",
     "heuristic": "经验规则",

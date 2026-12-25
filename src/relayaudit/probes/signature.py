@@ -104,7 +104,7 @@ def _replay_all(ctx: Context, capture: dict) -> Iterator[Finding]:
     send, evidence = ctx.target.messages, [capture["exchange"]]
     binding = capture["body"]["thinking"]["type"] == "adaptive"
     beta = BINDING_BETA if binding else None
-    intact = send(replay_body(capture), "思考签名 · 原样回传", beta=beta)
+    intact = send(replay_body(capture), "思考签名 · 原样回传", beta=beta, fine=(400, 403, 422))
     evidence.append(intact.exchange)
     if binding and not intact.ok and intact.status in (400, 403, 422):
         # The relay may simply not accept the beta controls.
@@ -232,9 +232,25 @@ def reused(findings: list[Finding], replies: list[Reply]) -> list[Finding]:
 
 
 def weigh(findings: list[Finding]) -> list[Finding]:
-    """A block another model could read is a warning by itself. With a second,
-    independent sign of another model it is the worst finding there is."""
+    """Corroborate weak signals with independent evidence. A block another
+    model could read is a warning by itself; with a second, independent sign
+    of another model it is the worst finding there is."""
     by_check = {f.check: f for f in findings}
+    hidden = by_check.get("hidden_content")
+    extras = by_check.get("reply_extras")
+    if extras is not None and extras.verdict is Verdict.ANOMALY and hidden is not None \
+            and hidden.verdict is Verdict.ANOMALY and hidden.severity == "major":
+        extras.severity = "major"
+        extras.detail += "；隐藏提示词计量同时异常，推广内容与请求改写可能相关"
+    identity = by_check.get("self_report")
+    if identity is not None and identity.verdict is Verdict.ANOMALY:
+        independent = [name for check, name in (("model_echo", "响应型号"), ("model_binding", "签名核验"),
+                                                ("param_rule", "型号约束"))
+                       if (f := by_check.get(check)) is not None and f.verdict is Verdict.ANOMALY
+                       and f.severity in ("critical", "major")]
+        if independent:
+            identity.severity = "major"
+            identity.detail += f"；{'、'.join(independent)}也存在独立异常"
     witness = by_check.get("model_binding")
     if witness is None or witness.verdict is not Verdict.ANOMALY:
         return findings

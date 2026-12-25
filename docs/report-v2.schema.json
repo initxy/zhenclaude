@@ -29,6 +29,7 @@
                      "detail": {"type": "string"}}
     },
     "stopped_early": {"type": ["string", "null"]},
+    "rounds": {"type": "array", "items": {"type": "object"}},
     "headline": {
       "type": "object",
       "required": ["verdict", "title", "summary"],
@@ -76,13 +77,24 @@
           "method": {"type": "string"},
           "problem": {"type": "string"},
           "advice": {"type": "string"},
-          "basis": {"enum": ["documented", "measured", "observed", "heuristic"]},
+          "basis": {"enum": ["documented", "official", "measured", "observed", "heuristic"]},
           "evidence": {"type": "array", "items": {"type": "string"}}
         }
       }
     },
     "requests": {"type": "object", "required": ["sent", "cap"]},
     "usage": {"type": "object", "required": ["input_tokens", "output_tokens"]},
+    "official_reference": {
+      "type": ["object", "null"],
+      "properties": {"enabled": {"type": "boolean"}, "endpoint": {"type": ["string", "null"]},
+                     "counts": {"type": "array", "items": {"type": "object"}}, "error": {"type": ["string", "null"]}}
+    },
+    "balance_reconciliation": {
+      "type": ["object", "null"],
+      "properties": {"complete": {"type": "boolean"}, "before": {"type": ["number", "null"]},
+                     "after": {"type": ["number", "null"]}, "currency": {"type": "string"},
+                     "spent": ["number", "null"], "note": {"type": "string"}}
+    },
     "exchanges": {
       "type": "array",
       "items": {

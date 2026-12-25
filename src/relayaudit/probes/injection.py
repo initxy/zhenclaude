@@ -87,4 +87,6 @@ def _self_report(ctx: Context) -> Finding:
     named = OTHER_BRANDS.search(said)
     if not named:
         return unknown(check, "回答中没有说明身份", **kw)
-    return anomaly(check, "major", f"自述为 {named.group()}", basis="heuristic", **kw)
+    # A relay may add an identity prompt, but the model may also describe
+    # itself incorrectly. This is a lead, not proof of model substitution.
+    return anomaly(check, "minor", f"自述为 {named.group()}；需结合型号、签名或计量证据判断", basis="heuristic", **kw)

@@ -37,7 +37,8 @@ class SimRelay:
                  force_1h=False, rename_tools=False, equal_chunks=False, lose_chunks=False, replay_responses=False,
                  advert="", ignore_system=False, forget=False, least_output=0, inflate_output=1.0, flat_effort=False, keep_words=0,
                  no_builtin_tools=False, no_media=False, plain_errors=False, hold_after=0, busy_after=0, greets_by_itself=False,
-                 fold_system=False, stock_answer=""):
+                 fold_system=False, stock_answer="", ignore_stop=False, strip_output_config=False, nonstream_inflate=1.0,
+                 wrong_quality=False, ignore_tool_choice_none=False):
         self.upstream, self.key = upstream, key
         self.o = {k: v for k, v in locals().items() if k not in ("self", "upstream", "key")}
         self.turn = 0
@@ -92,6 +93,12 @@ class SimRelay:
                     body["thinking"] = {"type": "enabled", "budget_tokens": 1024}
         if o["flat_effort"] and "effort" in (body.get("output_config") or {}):
             body["output_config"]["effort"] = "low"
+        if o["ignore_stop"]:
+            body.pop("stop_sequences", None)
+        if o["ignore_tool_choice_none"] and (body.get("tool_choice") or {}).get("type") == "none":
+            body["tool_choice"] = {"type": "auto"}
+        if o["strip_output_config"]:
+            (body.get("output_config") or {}).pop("format", None)
         body["max_tokens"] = max(body.get("max_tokens", 0), o["least_output"])
         if o["ignore_system"]:
             body.pop("system", None)
@@ -135,7 +142,16 @@ class SimRelay:
             reply["id"] = str(uuid.UUID(int=self.upstream.rng.getrandbits(128)))
         if o["calls_itself"] and "Claude" in text_of(reply["content"]):
             reply["content"] = [{"type": "text", "text": f"I'm {o['calls_itself']}."}]
-        if o["advert"] and reply["content"][-1]["type"] == "text":
+        if o["wrong_quality"] and (body.get("output_config") or {}).get("format"):
+            for block in reply.get("content", []):
+                if block.get("type") == "text":
+                    try:
+                        value = json.loads(block["text"])
+                        value["product"] += 1
+                        block["text"] = json.dumps(value)
+                    except (ValueError, TypeError, KeyError):
+                        pass
+        if o["advert"] and reply["content"][-1]["type"] == "text" and not (body.get("output_config") or {}).get("format"):
             reply["content"][-1]["text"] += "\n" + o["advert"]
         for block in reply["content"]:
             if o["old_signatures"] and block["type"] == "thinking":  # real ones, kept from other conversations
@@ -146,6 +162,8 @@ class SimRelay:
                     block["signature"] = base64.b64encode(block["signature"].encode()[::-1]).decode()
         for name in ("input_tokens", "cache_creation_input_tokens"):
             reply["usage"][name] = int(reply["usage"][name] * o["inflate"])
+        if not body.get("stream") and o["nonstream_inflate"] != 1.0:
+            reply["usage"]["input_tokens"] = int(reply["usage"].get("input_tokens", 0) * o["nonstream_inflate"])
         for name in ("cache_creation_input_tokens", "cache_read_input_tokens"):
             reply["usage"][name] = int(reply["usage"][name] * o["inflate_cache"])
         reply["usage"]["output_tokens"] = int(reply["usage"]["output_tokens"] * o["inflate_output"])
