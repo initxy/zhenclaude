@@ -2,6 +2,7 @@
 
 import itertools
 import random
+from dataclasses import replace
 
 from relayaudit.budget import RequestBudget
 from relayaudit.config import build
@@ -17,11 +18,14 @@ KEY = "sk-target-secret-1"
 PROBLEMS = ("fail", "warn", "gap")
 
 
-def audit(faults=None, *, model="claude-opus-5-6", mode="standard", seed=1, target=None, **kw):
+def audit(faults=None, *, model="claude-opus-5-6", mode="standard", seed=1, target=None, config=None, **kw):
     """Run one audit; `faults` is a preset name or SimRelay options."""
     options = PRESETS[faults] if isinstance(faults, str) else faults or {}
     client = target or SimClient(SimRelay(SimUpstream(seed), **options))
-    return run_audit(build("https://relay.example", KEY, model, mode=mode), client=client, seed=seed,
+    cfg = build("https://relay.example", KEY, model, mode=mode)
+    if config:
+        cfg = replace(cfg, **config)
+    return run_audit(cfg, client=client, seed=seed,
                      sleep=lambda s: None, **kw)
 
 

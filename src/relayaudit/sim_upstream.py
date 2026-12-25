@@ -31,7 +31,7 @@ READS = {
 RECORDS_PREFIX = MIDDLE - {"claude-opus-5"} | {"claude-opus-5-6", "claude-sonnet-5-6",
                                                "claude-fable-5-1", "claude-fable-5-2"}
 FIELDS = {"model", "messages", "system", "tools", "tool_choice", "thinking", "max_tokens", "stream", "metadata",
-          "output_config"}
+          "output_config", "stop_sequences"}
 BLOCK_FIELDS = {
     "text": {"type", "text", "cache_control"}, "thinking": {"type", "thinking", "signature"},
     "tool_use": {"type", "id", "name", "input"}, "tool_result": {"type", "tool_use_id", "content"},
@@ -249,6 +249,21 @@ class SimUpstream:
         dropped = self._check_thinking(body, beta, account)
         usage = self._usage(body, account)
         content, stop = self._answer(body)
+        sequences = body.get("stop_sequences") or []
+        if sequences:
+            for block in content:
+                if block.get("type") != "text":
+                    continue
+                hits = [(block["text"].find(seq), seq) for seq in sequences
+                        if isinstance(seq, str) and seq and seq in block["text"]]
+                if hits:
+                    position, sequence = min(hits)
+                    block["text"] = block["text"][:position]
+                    stop = "stop_sequence"
+                    message_stop_sequence = sequence
+                    break
+        else:
+            message_stop_sequence = None
         effort = (body.get("output_config") or {}).get("effort")
         if effort == "high" or (body.get("thinking") or {}).get("type") == "enabled":
             content.insert(0, {"type": "thinking", "thinking": "",
@@ -263,7 +278,7 @@ class SimUpstream:
                     block["text"] = " ".join(block["text"].split()[:body["max_tokens"]])
         usage["output_tokens"] = min(body["max_tokens"], count)
         message = {"id": self._id("msg_"), "type": "message", "role": "assistant", "model": model,
-                   "content": content, "stop_reason": stop, "stop_sequence": None, "usage": usage}
+                   "content": content, "stop_reason": stop, "stop_sequence": message_stop_sequence, "usage": usage}
         if beta:
             message["input_transformations"] = dropped
         return message
@@ -278,6 +293,16 @@ class SimUpstream:
             shop = re.search(r"The shop code is (SHOP-\w+)", before)
             return [{"type": "text", "text": f"{text} {shop.group(1)}" if shop else text}], "end_turn"
 
+        structured = (body.get("output_config") or {}).get("format")
+        if structured:
+            product = re.search(r"calculate (\d+) \* (\d+)", said)
+            remainder = re.search(r"(\d+) modulo (\d+)", said)
+            if product and remainder:
+                value = {"product": int(product.group(1)) * int(product.group(2)),
+                         "remainder": int(remainder.group(1)) % int(remainder.group(2))}
+                return [{"type": "text", "text": json.dumps(value)}], "end_turn"
+        if "word ALPHA" in said:
+            return [{"type": "text", "text": "ALPHA OMEGA"}], "end_turn"
         media = [b for b in blocks_of(last) if b["type"] in ("image", "document")]
         if media:
             text = media_text(media[0])
@@ -285,11 +310,24 @@ class SimUpstream:
             return say(code.group(1) if code else text)
         results = [b for b in blocks_of(last) if b["type"] == "tool_result"]
         if results:
-            return say("The status is " + " and ".join(json.loads(r["content"])["status"] for r in results) + ".")
-        tools, ticket = body.get("tools") or [], re.search(r"TK-\w+", said)
-        if tools and ticket:
-            return [{"type": "tool_use", "id": self._id("toolu_"), "name": tools[-1]["name"],
-                     "input": {"ticket": ticket.group()}}], "tool_use"
+            statuses = []
+            for result in results:
+                content = result.get("content")
+                try:
+                    statuses.append(json.loads(content)["status"])
+                except (ValueError, TypeError, KeyError):
+                    statuses.append(text_of(content).split(".")[0])
+            return say("The status is " + " and ".join(statuses) + ".")
+        tools, tickets = body.get("tools") or [], re.findall(r"TK-\w+", said)
+        if tools and tickets and (body.get("tool_choice") or {}).get("type") == "none":
+            return say(f"Parcel {tickets[-1]} can be checked when tool use is enabled.")
+        if tools and tickets:
+            if "both shipments" in said and len(tickets) >= 2:
+                return [{"type": "tool_use", "id": self._id("toolu_"), "name": tools[-1]["name"],
+                         "input": {"ticket": ticket}} for ticket in tickets[:2]], "tool_use"
+            if (body.get("tool_choice") or {}).get("type") != "none":
+                return [{"type": "tool_use", "id": self._id("toolu_"), "name": tools[-1]["name"],
+                         "input": {"ticket": tickets[-1]}}], "tool_use"
         if any(t.get("type") == SEARCH for t in tools):
             use = self._id("srvtoolu_")
             return [{"type": "server_tool_use", "id": use, "name": "web_search", "input": {}},
@@ -301,6 +339,11 @@ class SimUpstream:
         if re.search(r"your name|叫什么名字", said):
             return "I'm Claude Code, a command line tool. I help with software engineering tasks." \
                 if "Claude Code" in before else "I'm Claude, made by Anthropic. I can help you write and look things up."
+        if re.search(r"order number|订单号", said) and re.findall(r"ORD-\w+", said):
+            order = re.findall(r"ORD-\w+", said)[0]
+            return f"I have noted the order {order} and will check it shortly."
+        if said.strip().lower().startswith(("thank", "thanks")):
+            return "You are welcome. Is there anything else about the delivery?"
         labels = re.findall(r"PLT-\w+", said)
         if labels:
             return ", ".join(labels)
